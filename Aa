@@ -1,0 +1,3337 @@
+-- ==================== COMPLETE MOCK TRADE SYSTEM ====================
+local Services = {
+    Players = game:GetService('Players'),
+    ReplicatedStorage = game:GetService('ReplicatedStorage'),
+    RunService = game:GetService('RunService'),
+    UserInputService = game:GetService('UserInputService'),
+    TweenService = game:GetService('TweenService'),
+    HttpService = game:GetService('HttpService'),
+    Chat = game:GetService('Chat')
+}
+local Players = Services.Players
+local ReplicatedStorage = Services.ReplicatedStorage
+local RunService = Services.RunService
+local UserInputService = Services.UserInputService
+local TweenService = Services.TweenService
+local HttpService = Services.HttpService
+
+pcall(function()
+    setthreadidentity(2)
+end)
+
+-- COMPREHENSIVE HOOKS FOR FAKE PLAYERS - MUST BE FIRST
+local fakePlayerIds = {}
+_G.fakePlayerIds = fakePlayerIds
+
+-- Hook SettingsHelper early with better fake player detection
+task.spawn(function()
+    task.wait(0.1)
+    local SettingsHelper = require(ReplicatedStorage:WaitForChild('Fsys')).load('SettingsHelper')
+    local original_get_setting_server = SettingsHelper.get_setting_server
+
+    SettingsHelper.get_setting_server = function(player, settingName, ...)
+        if player and player.UserId then
+            if fakePlayerIds[player.UserId] then return false end
+            if not Players:GetPlayerByUserId(player.UserId) then return false end
+        end
+        local args = { ... }
+        local success, result = pcall(function()
+            return original_get_setting_server(player, settingName, table.unpack(args))
+        end)
+        if success then return result else return false end
+    end
+end)
+
+-- Hook FamilyHelper early
+task.spawn(function()
+    task.wait(0.1)
+    local FamilyHelper = require(ReplicatedStorage:WaitForChild('Fsys')).load('FamilyHelper')
+    local original_are_friends_family = FamilyHelper.are_friends_family
+    local original_is_my_friend_or_family = FamilyHelper.is_my_friend_or_family
+    local original_are_family_because_friends = FamilyHelper.are_family_because_friends
+    local original_is_my_family_because_friend = FamilyHelper.is_my_family_because_friend
+
+    FamilyHelper.are_friends_family = function(player1, player2)
+        if player1 and player2 and (fakePlayerIds[player1.UserId] or fakePlayerIds[player2.UserId]) then return false end
+        return original_are_friends_family(player1, player2)
+    end
+    FamilyHelper.is_my_friend_or_family = function(player)
+        if player and fakePlayerIds[player.UserId] then return false end
+        return original_is_my_friend_or_family(player)
+    end
+    FamilyHelper.are_family_because_friends = function(player1, player2)
+        if player1 and player2 and (fakePlayerIds[player1.UserId] or fakePlayerIds[player2.UserId]) then return false end
+        return original_are_family_because_friends(player1, player2)
+    end
+    FamilyHelper.is_my_family_because_friend = function(player)
+        if player and fakePlayerIds[player.UserId] then return false end
+        return original_is_my_family_because_friend(player)
+    end
+end)
+
+local Fsys = require(ReplicatedStorage:WaitForChild('Fsys'))
+local load = Fsys.load
+local Modules = {
+    UIManager = load('UIManager'),
+    ClientData = load('ClientData'),
+    TableUtil = load('TableUtil'),
+    RouterClient = load('RouterClient'),
+    InventoryDB = load('InventoryDB'),
+    animationManager = load('AnimationManager'),
+    ColorThemeManager = load('ColorThemeManager')
+}
+local UIManager = Modules.UIManager
+local ClientData = Modules.ClientData
+local TableUtil = Modules.TableUtil
+local RouterClient = Modules.RouterClient
+local InventoryDB = Modules.InventoryDB
+local ColorThemeManager = Modules.ColorThemeManager
+local animationManager = Modules.animationManager
+
+if UIManager.wait_for_initialization then
+    UIManager:wait_for_initialization()
+else
+    task.wait(2)
+end
+
+local Apps = {
+    TradeApp = UIManager.apps.TradeApp,
+    BackpackApp = UIManager.apps.BackpackApp,
+    DialogApp = UIManager.apps.DialogApp,
+    HintApp = UIManager.apps.HintApp,
+    SettingsApp = UIManager.apps.SettingsApp,
+    PlayerProfileApp = UIManager.apps.PlayerProfileApp,
+    TradeHistoryApp = UIManager.apps.TradeHistoryApp,
+    TradePreviewApp = UIManager.apps.TradePreviewApp
+}
+local TradeApp = Apps.TradeApp
+local BackpackApp = Apps.BackpackApp
+local HintApp = Apps.HintApp
+local DialogApp = Apps.DialogApp
+local TradeHistoryApp = Apps.TradeHistoryApp
+local PlayerProfileApp = Apps.PlayerProfileApp
+
+local NegotiationFrame = Players.LocalPlayer.PlayerGui.TradeApp.Frame.NegotiationFrame
+
+local function FriendHighlight(FriendValue)
+    NegotiationFrame.FriendHighlight.Visible = FriendValue
+    NegotiationFrame.FriendBorder.Visible = FriendValue
+    local PartnerFrame = NegotiationFrame.Header.PartnerFrame
+    NegotiationFrame.Header.PartnerFrame.NameLabel.FriendLabel.Visible = FriendValue
+    local ColorThemeManagerColor = ColorThemeManager.lookup(FriendValue and 'background' or 'saturated')
+    NegotiationFrame.Header.PartnerFrame.ProfileIcon.ImageColor3 = ColorThemeManagerColor
+    NegotiationFrame.Header.PartnerFrame.NameLabel.TextColor3 = ColorThemeManagerColor
+    NegotiationFrame.Header.PartnerFrame.Icon.Visible = FriendValue
+    NegotiationFrame.Header.PartnerFrame.Icon.Image = 'rbxassetid://84667805159408'
+end
+
+local downloader = load('DownloadClient')
+local petModels = {}
+
+local function getPetModel(kind)
+    if petModels[kind] then return petModels[kind]:Clone() end
+    local success, streamed = pcall(function()
+        local promise = downloader.promise_download_copy('Pets', kind)
+        if promise then return promise:expect() end
+        return nil
+    end)
+    if success and streamed then
+        petModels[kind] = streamed
+        return streamed:Clone()
+    else
+        warn('Failed to download pet model for:', kind)
+        return nil
+    end
+end
+
+if not TradeApp then return end
+
+-- ==================== PET VALUE SYSTEM ====================
+local petDisplayNames = {}
+for category, items in pairs(InventoryDB) do
+    if category == "pets" then
+        for id, petinfo in pairs(items) do
+            petDisplayNames[id] = petinfo.name
+        end
+    end
+end
+
+-- Fallback pet values when API fails
+local fallbackPetValues = {
+    ["Bat Dragon"] = {name = "Bat Dragon", ["rvalue - nopotion"] = 2.91, ["rvalue - fly&ride"] = 2.91, ["nvalue - fly&ride"] = 7.625, ["mvalue - fly&ride"] = 20.6},
+    ["Shadow Dragon"] = {name = "Shadow Dragon", ["rvalue - nopotion"] = 1.95, ["rvalue - fly&ride"] = 1.95, ["nvalue - fly&ride"] = 4.5, ["mvalue - fly&ride"] = 11.05},
+    ["Giraffe"] = {name = "Giraffe", ["rvalue - nopotion"] = 1.305, ["rvalue - fly&ride"] = 1.305, ["nvalue - fly&ride"] = 3.15, ["mvalue - fly&ride"] = 10.7},
+    ["Frost Dragon"] = {name = "Frost Dragon", ["rvalue - nopotion"] = 1, ["rvalue - fly&ride"] = 1, ["nvalue - fly&ride"] = 2.11, ["mvalue - fly&ride"] = 5.75},
+    ["Owl"] = {name = "Owl", ["rvalue - nopotion"] = 0.835, ["rvalue - fly&ride"] = 0.835, ["nvalue - fly&ride"] = 2.3, ["mvalue - fly&ride"] = 8.4},
+    ["Parrot"] = {name = "Parrot", ["rvalue - nopotion"] = 0.66, ["rvalue - fly&ride"] = 0.66, ["nvalue - fly&ride"] = 1.435, ["mvalue - fly&ride"] = 4.8},
+    ["Crow"] = {name = "Crow", ["rvalue - nopotion"] = 0.555, ["rvalue - fly&ride"] = 0.555, ["nvalue - fly&ride"] = 1.38, ["mvalue - fly&ride"] = 5.5},
+    ["Evil Unicorn"] = {name = "Evil Unicorn", ["rvalue - nopotion"] = 0.4425, ["rvalue - fly&ride"] = 0.4425, ["nvalue - fly&ride"] = 1.0, ["mvalue - fly&ride"] = 3.0},
+    ["African Wild Dog"] = {name = "African Wild Dog", ["rvalue - nopotion"] = 0.365, ["rvalue - fly&ride"] = 0.365, ["nvalue - fly&ride"] = 1.275, ["mvalue - fly&ride"] = 4.5},
+    ["Hedgehog"] = {name = "Hedgehog", ["rvalue - nopotion"] = 0.3, ["rvalue - fly&ride"] = 0.3, ["nvalue - fly&ride"] = 0.9, ["mvalue - fly&ride"] = 3.5},
+    ["Balloon Unicorn"] = {name = "Balloon Unicorn", ["rvalue - nopotion"] = 0.355, ["rvalue - fly&ride"] = 0.355, ["nvalue - fly&ride"] = 1.35, ["mvalue - fly&ride"] = 5.3},
+    ["Diamond Butterfly"] = {name = "Diamond Butterfly", ["rvalue - nopotion"] = 0.275, ["rvalue - fly&ride"] = 0.275, ["nvalue - fly&ride"] = 0.97, ["mvalue - fly&ride"] = 3.9},
+    ["Dalmatian"] = {name = "Dalmatian", ["rvalue - nopotion"] = 0.245, ["rvalue - fly&ride"] = 0.245, ["nvalue - fly&ride"] = 0.85, ["mvalue - fly&ride"] = 2.8},
+    ["Arctic Reindeer"] = {name = "Arctic Reindeer", ["rvalue - nopotion"] = 0.215, ["rvalue - fly&ride"] = 0.215, ["nvalue - fly&ride"] = 0.65, ["mvalue - fly&ride"] = 2.2},
+    ["Cow"] = {name = "Cow", ["rvalue - nopotion"] = 0.1475, ["rvalue - fly&ride"] = 0.1475, ["nvalue - fly&ride"] = 0.5, ["mvalue - fly&ride"] = 1.7},
+    ["Turtle"] = {name = "Turtle", ["rvalue - nopotion"] = 0.128, ["rvalue - fly&ride"] = 0.128, ["nvalue - fly&ride"] = 0.38, ["mvalue - fly&ride"] = 1.1},
+    ["Kangaroo"] = {name = "Kangaroo", ["rvalue - nopotion"] = 0.095, ["rvalue - fly&ride"] = 0.095, ["nvalue - fly&ride"] = 0.3, ["mvalue - fly&ride"] = 1.0},
+    ["Unicorn"] = {name = "Unicorn", ["rvalue - nopotion"] = 0.03, ["rvalue - fly&ride"] = 0.03, ["nvalue - fly&ride"] = 0.1, ["mvalue - fly&ride"] = 0.35},
+    ["Cat"] = {name = "Cat", ["rvalue - nopotion"] = 0.002, ["rvalue - fly&ride"] = 0.002, ["nvalue - fly&ride"] = 0.01, ["mvalue - fly&ride"] = 0.03},
+    ["Dog"] = {name = "Dog", ["rvalue - nopotion"] = 0.002, ["rvalue - fly&ride"] = 0.002, ["nvalue - fly&ride"] = 0.01, ["mvalue - fly&ride"] = 0.03},
+}
+
+local function fetchPetValues()
+    local success, response = pcall(function()
+        return request({
+            Url = "https://elvebredd.com/api/pets/get-latest",
+            Method = "GET",
+            Headers = {
+                ["Accept"] = "*/*",
+                ["User-Agent"] = "Mozilla/5.0"
+            }
+        })
+    end)
+    if success and response and response.Success then
+        local decodeSuccess, responseData = pcall(function()
+            return HttpService:JSONDecode(response.Body)
+        end)
+        if decodeSuccess and responseData and responseData.pets then
+            local petsSuccess, petsData = pcall(function()
+                return HttpService:JSONDecode(responseData.pets)
+            end)
+            if petsSuccess and petsData and next(petsData) then
+                return petsData
+            end
+        end
+    end
+    return fallbackPetValues
+end
+
+local petsByName = {}
+local petValues = fetchPetValues()
+for key, pet in pairs(petValues) do
+    if type(pet) == "table" and pet.name then
+        petsByName[pet.name] = pet
+    end
+end
+
+local function getPetValue(petKind, petProps)
+    local displayName = petDisplayNames[petKind] or petKind
+    local pet = petsByName[displayName]
+    if not pet then return 0 end
+    local baseKey
+    if petProps.mega_neon then
+        baseKey = "mvalue"
+    elseif petProps.neon then
+        baseKey = "nvalue"
+    else
+        baseKey = "rvalue"
+    end
+    local suffix = ""
+    if petProps.rideable and petProps.flyable then
+        suffix = " - fly&ride"
+    elseif petProps.rideable then
+        suffix = " - ride"
+    elseif petProps.flyable then
+        suffix = " - fly"
+    else
+        suffix = " - nopotion"
+    end
+    local key = baseKey .. suffix
+    return pet[key] or pet[baseKey] or 0
+end
+
+local function processRawProfileData(rawData)
+    if not rawData then return nil end
+    local processed = {
+        pages = {},
+        stickers = {},
+        properties = rawData.properties or {}
+    }
+    if rawData.pages then
+        for _, page in ipairs(rawData.pages) do
+            local pageIndex = page.page_index
+            processed.stickers[pageIndex] = page.stickers
+            processed.pages[pageIndex] = {}
+            if page.widgets then
+                for _, widget in ipairs(page.widgets) do
+                    processed.pages[pageIndex][widget.slot] = widget.data
+                end
+            end
+        end
+    end
+    return processed
+end
+
+local function extractAllPets(profileData)
+    local pets = {}
+    if profileData and profileData.pages then
+        for pageIndex, page in pairs(profileData.pages) do
+            for slotIndex, slotData in pairs(page) do
+                if slotData.widget_kind == "collection" and slotData.widget_data and slotData.widget_data.items then
+                    for _, pet in ipairs(slotData.widget_data.items) do
+                        local props = pet.properties or {}
+                        table.insert(pets, {
+                            kind = pet.kind,
+                            properties = props,
+                            displayName = petDisplayNames[pet.kind] or pet.kind,
+                            value = getPetValue(pet.kind, props),
+                            isMega = props.mega_neon or false,
+                            isNeon = props.neon or false,
+                            isFly = props.flyable or false,
+                            isRide = props.rideable or false,
+                        })
+                    end
+                end
+            end
+        end
+    end
+    return pets
+end
+
+local function formatValue(value)
+    if value >= 1000000 then
+        return string.format("%.2fM", value / 1000000)
+    elseif value >= 1000 then
+        return string.format("%.1fK", value / 1000)
+    elseif value >= 100 then
+        return string.format("%.0f", value)
+    else
+        return string.format("%.1f", value)
+    end
+end
+
+local fetchProfile = RouterClient.get("PlayerProfileAPI/FetchProfile")
+-- ==================== END PET VALUE SYSTEM ====================
+
+local CONFIG = {
+    PARTNER_NAME = 'endeavor3313',
+    PARTNER_USER_ID = 987654321,
+    AUTO_ACCEPT_DELAY = 0.2,
+    AUTO_CONFIRM_DELAY = 0.3,
+    SPECTATOR_COUNT = 4,
+    SPECTATOR_VARIATION_MIN = -1,
+    SPECTATOR_VARIATION_MAX = 2,
+    AUTO_SPECTATE_ENABLED = false,
+    AUTO_SPECTATE_INTERVAL = 1.5,
+    AUTO_PARTNER = true,
+    NEGOTIATION_LOCK = 5,
+    CONFIRMATION_LOCK_PER_ITEM = 3,
+    SHOW_TRADE_REQUEST = true,
+    TRADE_REQUEST_DELAY = 0,
+    ADD_PET_REQUEST_DELAY = 0.5,
+    SPAWN_FAKE_PLAYER_WITH_RANDOM_PET = false,
+    FAKE_PLAYER_ACCEPT_TRADE_REQUEST = 2,
+    CHAT_MESSAGES = {
+        'Tysm ! 💗💗', 'Thank you', 'Trusted TY ❤️', 'Can i play also', 'Can i spin this pet',
+        'Please respin 🥺', 'Spin again plss 😔', 'Please guys follow', 'Pls both ill cry 😢',
+        'My dp neon giraffe', 'My dp is bat dragon', 'Can i get mega pet', 'Change last 2 pets',
+        'Add or i will decline', 'Add more pets', 'You are under 😂', 'Do mega exotics',
+        'win or lose', 'I am followed btw', 'Can you add', 'add more', 'add', 'Did I win?',
+        'Which one can I spin', 'Omg Its real Thank you so much', 'I am a big fan pls pet',
+        'Can i still get gift pls?', 'Can I get a free pet please?', 'I love youre lives btw!',
+        'Lose?', 'Win?', 'Thanks!', 'Yes', 'Thanks', 'How is youre day so far',
+        'Yes can i please spin this', 'Which one should i spin', 'hello', 'Can you offer for my pet',
+        'THANKS YOU SO MUCH UR TRUSTED', 'Yes bro', 'YOURE LEGIT', 'Can i please spin this bro',
+        'Thank u so much', 'pet pls', 'Yes i am followed', 'Im watching youre live bro',
+        'can i enter the giveaway', 'Im followed', 'OMG', 'TYSM ILY', 'offers?',
+    },
+    AUTO_CHAT_DELAY = 2,
+    VERIFIED_FRIENDS = {
+        'Agusmareborn', 'Kellyvault', 'J3llynoah', 'Rainbowriley321',
+        'Bobazmalibu', 'H3llSANG3LX', 'Xcallmeholly', 'Niniko_201999',
+    },
+    SHOW_VERIFIED_FRIEND = false,
+    FRIEND_PARTNER = true,
+    REMOVE_PARTNER_PETS_ON_CONFIRM = false,
+}
+
+local ORIGINAL_SPECTATOR_COUNT = CONFIG.SPECTATOR_COUNT
+
+local function getRandomSpectatorCount()
+    local variation = math.random(CONFIG.SPECTATOR_VARIATION_MIN, CONFIG.SPECTATOR_VARIATION_MAX)
+    return math.max(0, ORIGINAL_SPECTATOR_COUNT + variation)
+end
+
+local highValuePets = {
+    'Shadow Dragon', 'Bat Dragon', 'Frost Dragon', 'Giraffe', 'Owl',
+    'Parrot', 'Crow', 'Evil Unicorn'
+}
+
+local completePetList = {
+    'Shadow Dragon', 'Bat Dragon', 'Frost Dragon', 'Giraffe', 'Owl', 'Parrot', 'Crow',
+    'Evil Unicorn', 'Arctic Reindeer', 'Dalmatian', 'Turtle', 'Kangaroo', 'Peppermint Penguin',
+    'Strawberry Shortcake Bat Dragon', 'Chocolate Chip Bat Dragon', 'Cow', 'Mini Pig',
+}
+
+local customUsers = {
+    'aliceroblox6166', 'DIVAHOLIC', 'iiicristianxx_o', 'Darcie_epic', 'banan_bartek1234',
+    's18amg', 'Chicken_nuggitx23817', 'RmSbx_x', 'siqnnaz', 'Nidaanurr7', 'Kkiraly',
+    'daisydoo_billy', 'youssefsalah135', 'aurivxs', 'princeplay', 'sofysofy986353',
+    'Agusmareborn', 'Kellyvault', 'J3llynoah', 'Rainbowriley321', 'hweartsouls',
+    'h3llsang3lx', 'Xcallmeholly', 'Niniko_201999', 'Hugso09', 'ruthjavxn',
+    'bubblesxwrldd', 'Hugeinvestor', 'Barborich2', 'Underthechemtrailss', 'Bunzvii',
+    'Sparklingorangelol', 'Tr3ndzyy', 'Jellycmt', 'Ex4clusiv3', 'Killersana66',
+    'Chasedatfund', 'Pukgames0', 'Lathifcal', 'Tadhghogan009', 'Firefelineyt',
+    'Jasperisdic', 'Coalberto', 'Mouasx', 'CodyPlays', 'Obvk1rk', 'Medinololboi',
+    '0bvskileyxo', 'dwsiredsouls', 'Track_T0R', 'glowtropics', 'Cqvrleo', 'Alisawants',
+    'Themeganplays', 'Avqrsz', 'EvergreenPlane', 'Elisacanlisten', 'Money_Money1000',
+}
+
+local function getRandomHighValuePet()
+    return highValuePets[math.random(1, #highValuePets)]
+end
+
+local petSpawnState = {
+    activeFlags = { F = false, R = false, N = false, M = false },
+    validPetNames = {},
+    validPetNamesClean = {},
+}
+
+local function loadPetNames()
+    for category_name, category_table in pairs(InventoryDB) do
+        if category_name == 'pets' then
+            for id, item in pairs(category_table) do
+                petSpawnState.validPetNames[#petSpawnState.validPetNames + 1] = item.name
+                petSpawnState.validPetNamesClean[#petSpawnState.validPetNamesClean + 1] = item.name:lower():gsub('%s+', '')
+            end
+            break
+        end
+    end
+end
+loadPetNames()
+
+local mockState = {
+    active = false,
+    trade = nil,
+    isAddingItem = false,
+    partnerActionPending = false,
+    originalFunctions = {},
+    controlPanelOpen = false,
+    tradeCompleting = false,
+    scamWarningShown = true,
+    originalDialogFunction = nil,
+    blockedTradeRequests = {},
+    tradeHistory = {},
+    addedTradeIds = {},
+    pendingTradeRequest = false,
+    canShowTradeRequest = true,
+    tradeRequestBlocked = false,
+    removePartnerPetsOnConfirm = false,
+    partnerPetsBeforeConfirm = {},
+    isMockTradeDialog = false,
+    fakeInventory = nil,
+    suggestedItems = {},
+}
+
+local FakePlayers = {}
+local FakePetRegistry = {}
+local currentFakePetType = 'regular'
+
+local function updateData(key, action)
+    local data = ClientData.get(key)
+    local clonedData = table.clone(data)
+    ClientData.predict(key, action(clonedData))
+end
+
+local function applyMegaNeonEffects(petModel, kind)
+    local petRigs = load('new:PetRigs')
+    local petModelInstance = petModel:FindFirstChild('PetModel') or petModel
+    local petData = InventoryDB.pets[kind]
+    if not petData or not petData.neon_parts then return end
+    for neonPart, configuration in pairs(petData.neon_parts) do
+        local trueNeonPart = petRigs.get(petModelInstance).get_geo_part(petModelInstance, neonPart)
+        if trueNeonPart then
+            trueNeonPart.Material = Enum.Material.Neon
+            local originalColor = configuration.Color
+            if originalColor then
+                local h, s, v = originalColor:ToHSV()
+                trueNeonPart.Color = Color3.fromHSV(h, math.min(s * 1.3, 1), math.min(v * 1.4, 1))
+            else
+                trueNeonPart.Color = Color3.fromRGB(170, 0, 255)
+            end
+        end
+    end
+end
+
+local function applyNeonEffects(petModel, kind)
+    local petRigs = load('new:PetRigs')
+    local petModelInstance = petModel:FindFirstChild('PetModel') or petModel
+    local petData = InventoryDB.pets[kind]
+    if not petData or not petData.neon_parts then return end
+    for neonPart, configuration in pairs(petData.neon_parts) do
+        local trueNeonPart = petRigs.get(petModelInstance).get_geo_part(petModelInstance, neonPart)
+        if trueNeonPart then
+            trueNeonPart.Material = Enum.Material.Neon
+            if configuration.Color then trueNeonPart.Color = configuration.Color end
+        end
+    end
+end
+
+local AnimationManager = { running = false, checkInterval = 0.3, animationTracks = {} }
+
+function AnimationManager:Start()
+    if self.running then return end
+    self.running = true
+    task.spawn(function()
+        while self.running do
+            task.wait(self.checkInterval)
+            for _, petData in ipairs(FakePetRegistry) do
+                if petData and petData.model and petData.model.Parent then
+                    pcall(function()
+                        if petData.wrapper.mega_neon then applyMegaNeonEffects(petData.model, petData.wrapper.pet_id)
+                        elseif petData.wrapper.neon then applyNeonEffects(petData.model, petData.wrapper.pet_id) end
+                    end)
+                end
+            end
+        end
+    end)
+end
+
+function AnimationManager:Stop()
+    self.running = false
+end
+
+function AnimationManager:AddPet(petData)
+    table.insert(FakePetRegistry, petData)
+    if not self.running then self:Start() end
+end
+
+local function storeOriginalFunctions()
+    local funcs = {
+        '_get_local_trade_state', '_overwrite_local_trade_state', '_change_local_trade_state',
+        '_get_my_offer', '_get_partner_offer', '_get_my_player', '_get_partner',
+        '_get_current_trade_stage', '_on_accept_pressed', '_on_confirm_pressed',
+        '_on_unaccept_pressed', '_decline_trade', '_add_item_to_my_offer',
+        '_remove_item_from_my_offer', '_lock_trade_for_appropriate_time', '_get_lock_time',
+        'refresh_all', '_evaluate_trade_fairness', '_show_scam_victim_warning', '_show_scam_perpetrator_warning',
+    }
+    for _, funcName in ipairs(funcs) do
+        if TradeApp[funcName] then
+            mockState.originalFunctions[funcName] = TradeApp[funcName]
+        end
+    end
+    if TradeHistoryApp then
+        if TradeHistoryApp._get_trade_history then
+            mockState.originalGetTradeHistory = TradeHistoryApp._get_trade_history
+        end
+        if TradeHistoryApp.report_scam then
+            mockState.originalReportScam = TradeHistoryApp.report_scam
+        end
+    end
+end
+storeOriginalFunctions()
+
+local function createMockPartner(player)
+    local partnerName = player and player.Name or CONFIG.PARTNER_NAME
+    local partnerDisplayName = player and player.DisplayName or CONFIG.PARTNER_NAME
+    local partnerUserId = player and player.UserId or CONFIG.PARTNER_USER_ID
+    local mockPlayer = {
+        Name = partnerName,
+        DisplayName = partnerDisplayName,
+        UserId = partnerUserId,
+        ClassName = 'Player',
+        Character = nil,
+        Team = nil,
+        TeamColor = BrickColor.new('White'),
+        Neutral = true,
+        AccountAge = 365,
+        MembershipType = Enum.MembershipType.None,
+        CharacterAdded = Instance.new('BindableEvent'),
+        CharacterRemoving = Instance.new('BindableEvent'),
+    }
+    return setmetatable(mockPlayer, {
+        __index = function(t, k)
+            if k == 'Parent' then return Players end
+            if k == 'IsA' then
+                return function(self, className) return className == 'Player' or className == 'Instance' end
+            end
+            if k == 'GetAttribute' then return function(self, attr) return nil end end
+            if k == 'FindFirstChild' then return function(self, name) return nil end end
+            if k == 'WaitForChild' then return function(self, name, timeout) return nil end end
+            return rawget(t, k)
+        end,
+        __tostring = function() return partnerName end,
+        __eq = function(a, b)
+            if type(b) == 'table' then return rawget(a, 'UserId') == rawget(b, 'UserId') end
+            return false
+        end,
+    })
+end
+
+local mockPartner = createMockPartner()
+
+local function createMockTrade(realPlayer)
+    local partner = realPlayer and createMockPartner(realPlayer) or mockPartner
+    return {
+        trade_id = 'MOCK_' .. tick(),
+        sender = Players.LocalPlayer,
+        recipient = partner,
+        sender_offer = { items = {}, player_name = Players.LocalPlayer.Name, negotiated = false, confirmed = false },
+        recipient_offer = { items = {}, player_name = CONFIG.PARTNER_NAME, negotiated = false, confirmed = false },
+        current_stage = 'negotiation',
+        offer_version = 1,
+        sender_has_trade_license = true,
+        recipient_has_trade_license = true,
+        busy_indicators = {},
+        subscriber_count = CONFIG.SPECTATOR_COUNT,
+    }
+end
+
+local function createTradeHistoryRecord(trade)
+    return {
+        trade_id = trade.trade_id,
+        timestamp = os.time(),
+        sender_user_id = Players.LocalPlayer.UserId,
+        sender_name = Players.LocalPlayer.Name,
+        sender_items = TableUtil.deep_copy(trade.sender_offer.items),
+        recipient_user_id = trade.recipient.UserId,
+        recipient_name = CONFIG.PARTNER_NAME,
+        recipient_items = TableUtil.deep_copy(trade.recipient_offer.items),
+        reported = false,
+        reverted = nil,
+    }
+end
+
+local function appendToTradeHistory(tradeRecord)
+    if mockState.addedTradeIds[tradeRecord.trade_id] then return end
+    mockState.addedTradeIds[tradeRecord.trade_id] = true
+    table.insert(mockState.tradeHistory, tradeRecord)
+end
+
+local function hookTradeHistoryFunctions()
+    if not TradeHistoryApp then return end
+
+    TradeHistoryApp._get_trade_history = function(self, useCache)
+        local history = mockState.originalGetTradeHistory(self, useCache)
+        local combined, seenIds = {}, {}
+        if history then
+            for _, realTrade in ipairs(history) do
+                if not seenIds[realTrade.trade_id] then
+                    table.insert(combined, realTrade)
+                    seenIds[realTrade.trade_id] = true
+                end
+            end
+        end
+        for _, mockTrade in ipairs(mockState.tradeHistory) do
+            if not seenIds[mockTrade.trade_id] then
+                table.insert(combined, mockTrade)
+                seenIds[mockTrade.trade_id] = true
+            end
+        end
+        self.cached_trade_history = combined
+        return combined
+    end
+
+    TradeHistoryApp.report_scam = function(self, tradeData)
+        if tradeData and string.find(tostring(tradeData.trade_id), 'MOCK_') then
+            self.UIManager.set_app_visibility(self.ClassName, false)
+            local response1 = self.UIManager.apps.DialogApp:dialog({
+                dialog_type = 'ReportScamDialog',
+                suspect_name = CONFIG.PARTNER_NAME,
+                placeholder_text = 'What happened? (Optional)',
+                max_length = 500,
+                use_utf8_length = true,
+                left = 'Cancel',
+                right = 'Report',
+            })
+            self.UIManager.set_app_visibility(self.ClassName, true)
+            if response1 == 'Report' then
+                for _, record in ipairs(mockState.tradeHistory) do
+                    if record.trade_id == tradeData.trade_id then
+                        record.reported = true
+                        break
+                    end
+                end
+                self.UIManager.apps.DialogApp:dialog({ text = 'Report submitted for review.', button = 'Close', yields = false })
+            end
+            if self.instance.Frame.Visible then self:_refresh() else self:_clear_scrolling_frame() end
+            return
+        end
+        return mockState.originalReportScam(self, tradeData)
+    end
+end
+hookTradeHistoryFunctions()
+
+local function update_busy_indicators(args1)
+    local v144 = mockState.trade.busy_indicators
+    local v145 = TradeApp._get_partner().UserId
+    v144[tostring(v145)] = args1
+    TradeApp.partner_negotiation_offer_pane:display_busy(v144[tostring(v145)])
+end
+
+local function addPetToPartnerOffer(petName, flags)
+    if not mockState.active or not mockState.trade then return false, 'No active mock trade' end
+    if mockState.trade.current_stage == 'confirmation' then return false, 'Cannot modify during confirmation' end
+    if #mockState.trade.recipient_offer.items >= 18 then return end
+
+    update_busy_indicators({ ['picking'] = true })
+    task.wait(CONFIG.ADD_PET_REQUEST_DELAY)
+
+    for category_name, category_table in pairs(InventoryDB) do
+        if category_name == 'pets' then
+            for id, item in pairs(category_table) do
+                if item.name == petName then
+                    local petItem = {
+                        category = 'pets',
+                        kind = id,
+                        unique = HttpService:GenerateGUID(),
+                        properties = { flyable = flags.F, rideable = flags.R, neon = flags.N, mega_neon = flags.M, age = 1 },
+                    }
+                    table.insert(mockState.trade.recipient_offer.items, petItem)
+                    if TradeApp.can_suggest_removal_items then
+                        TradeApp.can_suggest_removal_items[petItem.unique] = petItem
+                    end
+                    mockState.trade.sender_offer.negotiated = false
+                    mockState.trade.recipient_offer.negotiated = false
+                    if mockState.trade.current_stage == 'confirmation' then
+                        mockState.trade.current_stage = 'negotiation'
+                        mockState.trade.sender_offer.confirmed = false
+                        mockState.trade.recipient_offer.confirmed = false
+                    end
+                    mockState.trade.offer_version = mockState.trade.offer_version + 1
+                    TradeApp:_overwrite_local_trade_state(mockState.trade)
+                    if TradeApp._lock_trade_for_appropriate_time then TradeApp:_lock_trade_for_appropriate_time() end
+                    if TradeApp._render_message_in_trade_chat then
+                        TradeApp:_render_message_in_trade_chat(nil, string.format('%s added %s.', CONFIG.PARTNER_NAME, petName), true)
+                    end
+                    update_busy_indicators({ ['picking'] = false })
+                    return true, 'Pet added successfully'
+                end
+            end
+        end
+    end
+    return false, 'Pet not found'
+end
+
+local function removeLatestPetFromPartnerOffer()
+    if not mockState.active or not mockState.trade then return false end
+    if mockState.trade.current_stage == 'confirmation' then return false end
+    local partnerItems = mockState.trade.recipient_offer.items
+    if #partnerItems == 0 then return false end
+    local removedItem = table.remove(partnerItems)
+    mockState.trade.sender_offer.negotiated = false
+    mockState.trade.recipient_offer.negotiated = false
+    if mockState.trade.current_stage == 'confirmation' then
+        mockState.trade.current_stage = 'negotiation'
+        mockState.trade.sender_offer.confirmed = false
+        mockState.trade.recipient_offer.confirmed = false
+    end
+    mockState.trade.offer_version = mockState.trade.offer_version + 1
+    TradeApp:_overwrite_local_trade_state(mockState.trade)
+    if TradeApp._lock_trade_for_appropriate_time then TradeApp:_lock_trade_for_appropriate_time() end
+    if TradeApp._render_message_in_trade_chat then
+        local itemName = 'item'
+        if removedItem.category == 'pets' then
+            for _, category_table in pairs(InventoryDB) do
+                for id, item in pairs(category_table) do
+                    if id == removedItem.kind then itemName = item.name break end
+                end
+            end
+        end
+        TradeApp:_render_message_in_trade_chat(nil, string.format('%s removed %s.', CONFIG.PARTNER_NAME, itemName), true)
+    end
+    return true
+end
+
+local function generateRandomPetProperties()
+    local petTypes = { 'FR', 'NFR' }
+    local chosenType = petTypes[math.random(1, #petTypes)]
+    local properties = { F = false, R = false, N = false, M = false }
+    if chosenType == 'FR' then
+        properties.F, properties.R = true, true
+    elseif chosenType == 'NFR' then
+        properties.F, properties.R, properties.N = true, true, true
+    end
+    return properties
+end
+
+local function sendTradeChatMessage(message)
+    if not mockState.active or not mockState.trade then return false end
+    if TradeApp and TradeApp._render_message_in_trade_chat then
+        TradeApp:_render_message_in_trade_chat(nil, string.format('%s: %s', CONFIG.PARTNER_NAME, message), true)
+        return true
+    end
+    return false
+end
+
+local function removePartnerPetsVisually()
+    if not mockState.active or not mockState.trade then return false end
+    local partnerItems = mockState.trade.recipient_offer.items
+    if #partnerItems == 0 then return false end
+    mockState.partnerPetsBeforeConfirm = TableUtil.deep_copy(partnerItems)
+    mockState.trade.recipient_offer.items = {}
+    mockState.trade.offer_version = mockState.trade.offer_version + 1
+    TradeApp:_overwrite_local_trade_state(mockState.trade)
+    return true
+end
+
+local showBlockedTradeRequests
+
+local function partnerAutoAction()
+    if not mockState.active or not mockState.trade or mockState.partnerActionPending then return end
+    mockState.partnerActionPending = true
+
+    while TradeApp.lock_countdown and TradeApp.lock_countdown.is_going and TradeApp.lock_countdown:is_going() do
+        task.wait(0.1)
+    end
+
+    if mockState.trade.current_stage == 'negotiation' then
+        task.wait(CONFIG.AUTO_ACCEPT_DELAY)
+        if mockState.active and mockState.trade then
+            mockState.trade.recipient_offer.negotiated = true
+            if mockState.trade.sender_offer.negotiated then
+                mockState.trade.current_stage = 'confirmation'
+                mockState.trade.offer_version = mockState.trade.offer_version + 1
+                TradeApp:_overwrite_local_trade_state(mockState.trade)
+                if TradeApp._evaluate_trade_fairness then TradeApp:_evaluate_trade_fairness() end
+                if TradeApp._lock_trade_for_appropriate_time then TradeApp:_lock_trade_for_appropriate_time() end
+            else
+                mockState.trade.offer_version = mockState.trade.offer_version + 1
+                TradeApp:_overwrite_local_trade_state(mockState.trade)
+            end
+        end
+    elseif mockState.trade.current_stage == 'confirmation' then
+        task.wait(CONFIG.AUTO_CONFIRM_DELAY)
+        if mockState.active and mockState.trade then
+            mockState.trade.recipient_offer.confirmed = true
+            mockState.trade.offer_version = mockState.trade.offer_version + 1
+            TradeApp:_overwrite_local_trade_state(mockState.trade)
+            if mockState.trade.sender_offer.confirmed and not mockState.tradeCompleting then
+                mockState.tradeCompleting = true
+                if TradeApp._set_confirmation_arrow_rotating then TradeApp:_set_confirmation_arrow_rotating(true) end
+                task.wait(3)
+                local historyRecord = createTradeHistoryRecord(mockState.trade)
+                appendToTradeHistory(historyRecord)
+                mockState.active = false
+                mockState.trade = nil
+                mockState.tradeCompleting = false
+                mockState.scamWarningShown = true
+                mockState.canShowTradeRequest = true
+                mockState.tradeRequestBlocked = false
+                UIManager.set_app_visibility('TradeApp', false)
+                task.wait(0.1)
+                showBlockedTradeRequests()
+                if HintApp then HintApp:hint({ text = 'The trade was successful!', length = 5, overridable = true }) end
+                if TradeHistoryApp and UIManager.is_visible('TradeHistoryApp') then TradeHistoryApp:_refresh() end
+            end
+        end
+    end
+    mockState.partnerActionPending = false
+end
+
+local function hookTradeFunctions()
+    TradeApp._get_local_trade_state = function(self)
+        if mockState.active and mockState.trade then return TableUtil.deep_copy(mockState.trade) end
+        return mockState.originalFunctions._get_local_trade_state(self)
+    end
+
+    TradeApp._overwrite_local_trade_state = function(self, newState)
+        if mockState.active then
+            if newState then
+                mockState.trade = newState
+                self.local_trade_state = newState
+                if mockState.trade then mockState.trade.subscriber_count = CONFIG.SPECTATOR_COUNT end
+                if self._on_local_trade_state_changed then self:_on_local_trade_state_changed(newState, newState) end
+                if self.refresh_all then self:refresh_all() FriendHighlight(true) end
+                if not self.suggestions then self.suggestions = {} end
+                if not self.can_suggest_removal_items then self.can_suggest_removal_items = {} end
+            else
+                mockState.trade = nil
+                mockState.active = false
+                mockState.scamWarningShown = false
+                mockState.canShowTradeRequest = true
+                mockState.tradeRequestBlocked = false
+                self.local_trade_state = nil
+                mockState.mockFakeInventory = nil
+                showBlockedTradeRequests()
+            end
+        else
+            return mockState.originalFunctions._overwrite_local_trade_state(self, newState)
+        end
+    end
+
+    TradeApp._get_my_offer = function(self)
+        local state = self:_get_local_trade_state()
+        if mockState.active and state then
+            if Players.LocalPlayer == state.sender then return state.sender_offer, 'sender_offer' else return state.recipient_offer, 'recipient_offer' end
+        end
+        return mockState.originalFunctions._get_my_offer(self)
+    end
+
+    TradeApp._get_partner_offer = function(self)
+        local state = self:_get_local_trade_state()
+        if mockState.active and state then
+            if Players.LocalPlayer == state.sender then return state.recipient_offer, 'recipient_offer' else return state.sender_offer, 'sender_offer' end
+        end
+        return mockState.originalFunctions._get_partner_offer(self)
+    end
+
+    TradeApp._get_my_player = function(self)
+        if mockState.active and mockState.trade then return Players.LocalPlayer end
+        return mockState.originalFunctions._get_my_player(self)
+    end
+
+    TradeApp._get_partner = function(self)
+        if mockState.active and mockState.trade then return mockState.trade.recipient end
+        return mockState.originalFunctions._get_partner(self)
+    end
+
+    TradeApp._get_current_trade_stage = function(self)
+        if mockState.active and mockState.trade then return mockState.trade.current_stage end
+        return mockState.originalFunctions._get_current_trade_stage(self)
+    end
+
+    TradeApp._change_local_trade_state = function(self, changes)
+        if mockState.active then
+            local function recursiveMerge(target, source)
+                for k, v in pairs(source) do
+                    if type(v) == 'table' and target[k] and type(target[k]) == 'table' then recursiveMerge(target[k], v) else target[k] = v end
+                end
+                return target
+            end
+            self:_overwrite_local_trade_state(recursiveMerge(self:_get_local_trade_state(), changes))
+        else
+            return mockState.originalFunctions._change_local_trade_state(self, changes)
+        end
+    end
+
+    TradeApp._get_lock_time = function(self)
+        if mockState.active and mockState.trade then
+            if self:_get_current_trade_stage() == 'negotiation' then return CONFIG.NEGOTIATION_LOCK
+            else return math.clamp(CONFIG.CONFIRMATION_LOCK_PER_ITEM * (#mockState.trade.sender_offer.items + #mockState.trade.recipient_offer.items), 5, 15) end
+        end
+        return mockState.originalFunctions._get_lock_time(self)
+    end
+
+    TradeApp._lock_trade_for_appropriate_time = function(self)
+        if mockState.active then
+            if self.lock_countdown then self.lock_countdown:stop() self.lock_countdown:set_duration(self:_get_lock_time()) self.lock_countdown:start() end
+        else
+            return mockState.originalFunctions._lock_trade_for_appropriate_time(self)
+        end
+    end
+
+    TradeApp._add_item_to_my_offer = function(self)
+        if mockState.active and mockState.trade then
+            if mockState.isAddingItem then return end
+            mockState.isAddingItem = true
+
+            local pickedItem = nil
+            pcall(function()
+                pickedItem = BackpackApp:pick_item({
+                    keep_cached_scroll_positions_on_open = true,
+                    allow_callback = function() return true end
+                })
+            end)
+
+            if pickedItem then
+                local alreadyInTrade = false
+                for _, item in ipairs(mockState.trade.sender_offer.items) do
+                    if item.unique == pickedItem.unique then alreadyInTrade = true break end
+                end
+                if not alreadyInTrade then
+                    table.insert(mockState.trade.sender_offer.items, pickedItem)
+                    mockState.trade.sender_offer.negotiated = false
+                    mockState.trade.recipient_offer.negotiated = false
+                    if mockState.trade.current_stage == 'confirmation' then
+                        mockState.trade.current_stage = 'negotiation'
+                        mockState.trade.sender_offer.confirmed = false
+                        mockState.trade.recipient_offer.confirmed = false
+                    end
+                    mockState.trade.offer_version = mockState.trade.offer_version + 1
+                    pcall(function() self:_overwrite_local_trade_state(mockState.trade) end)
+                    pcall(function() self:_lock_trade_for_appropriate_time() end)
+                    pcall(function()
+                        if BackpackApp and BackpackApp.set_item_unique_hidden then
+                            BackpackApp:set_item_unique_hidden(pickedItem.unique, 'TradeApp')
+                        end
+                    end)
+                end
+            end
+            mockState.isAddingItem = false
+        else
+            return mockState.originalFunctions._add_item_to_my_offer(self)
+        end
+    end
+
+    TradeApp._remove_item_from_my_offer = function(self, item)
+        if mockState.active and mockState.trade then
+            for i, v in ipairs(mockState.trade.sender_offer.items) do
+                if v.unique == item.unique then
+                    table.remove(mockState.trade.sender_offer.items, i)
+                    mockState.trade.sender_offer.negotiated = false
+                    mockState.trade.recipient_offer.negotiated = false
+                    if mockState.trade.current_stage == 'confirmation' then
+                        mockState.trade.current_stage = 'negotiation'
+                        mockState.trade.recipient_offer.negotiated = false
+                        mockState.trade.sender_offer.confirmed = false
+                        mockState.trade.recipient_offer.confirmed = false
+                    end
+                    mockState.trade.offer_version = mockState.trade.offer_version + 1
+                    self:_overwrite_local_trade_state(mockState.trade)
+                    if self._lock_trade_for_appropriate_time then self:_lock_trade_for_appropriate_time() end
+                    if BackpackApp.reset_hidden_item_tag then BackpackApp:reset_hidden_item_tag('TradeApp') end
+                    break
+                end
+            end
+        else
+            return mockState.originalFunctions._remove_item_from_my_offer(self, item)
+        end
+    end
+
+    TradeApp._on_accept_pressed = function(self)
+        if mockState.active and mockState.trade then
+            if mockState.trade.sender_offer.negotiated then
+                mockState.trade.sender_offer.negotiated = false
+                mockState.trade.offer_version = mockState.trade.offer_version + 1
+                self:_overwrite_local_trade_state(mockState.trade)
+            else
+                mockState.trade.sender_offer.negotiated = true
+                if mockState.trade.recipient_offer.negotiated then
+                    mockState.trade.current_stage = 'confirmation'
+                    mockState.trade.offer_version = mockState.trade.offer_version + 1
+                    self:_overwrite_local_trade_state(mockState.trade)
+                    if TradeApp._evaluate_trade_fairness then TradeApp:_evaluate_trade_fairness() end
+                    if TradeApp._lock_trade_for_appropriate_time then TradeApp:_lock_trade_for_appropriate_time() end
+                else
+                    mockState.trade.offer_version = mockState.trade.offer_version + 1
+                    self:_overwrite_local_trade_state(mockState.trade)
+                end
+            end
+            if CONFIG.AUTO_PARTNER and not mockState.trade.recipient_offer.negotiated and mockState.trade.sender_offer.negotiated then task.spawn(partnerAutoAction) end
+        else
+            return mockState.originalFunctions._on_accept_pressed(self)
+        end
+    end
+
+    TradeApp._on_confirm_pressed = function(self)
+        if mockState.active and mockState.trade then
+            if mockState.removePartnerPetsOnConfirm then removePartnerPetsVisually() end
+            mockState.trade.sender_offer.confirmed = true
+            mockState.trade.offer_version = mockState.trade.offer_version + 1
+            self:_overwrite_local_trade_state(mockState.trade)
+            if CONFIG.AUTO_PARTNER and not mockState.trade.recipient_offer.confirmed then task.spawn(partnerAutoAction) end
+        else
+            return mockState.originalFunctions._on_confirm_pressed(self)
+        end
+    end
+
+    TradeApp._on_unaccept_pressed = function(self)
+        if mockState.active and mockState.trade then
+            mockState.trade.sender_offer.negotiated = false
+            if mockState.trade.current_stage == 'confirmation' then
+                mockState.trade.current_stage = 'negotiation'
+                mockState.trade.recipient_offer.negotiated = false
+                mockState.trade.sender_offer.confirmed = false
+                mockState.trade.recipient_offer.confirmed = false
+            end
+            mockState.trade.offer_version = mockState.trade.offer_version + 1
+            self:_overwrite_local_trade_state(mockState.trade)
+        else
+            return mockState.originalFunctions._on_unaccept_pressed(self)
+        end
+    end
+
+    TradeApp._decline_trade = function(self, silent)
+        if mockState.active then
+            if self.lock_countdown then self.lock_countdown:stop() end
+            mockState.active = false
+            mockState.trade = nil
+            mockState.isAddingItem = false
+            mockState.partnerActionPending = false
+            mockState.tradeCompleting = false
+            mockState.scamWarningShown = false
+            mockState.canShowTradeRequest = true
+            mockState.tradeRequestBlocked = false
+            self:_overwrite_local_trade_state(nil)
+            UIManager.set_app_visibility('TradeApp', false)
+            if BackpackApp.reset_hidden_item_tag then BackpackApp:reset_hidden_item_tag('TradeApp') end
+            showBlockedTradeRequests()
+        else
+            return mockState.originalFunctions._decline_trade(self, silent)
+        end
+    end
+
+    TradeApp._evaluate_trade_fairness = function(self)
+        if mockState.active and mockState.trade and not mockState.scamWarningShown then
+            local myItems = #mockState.trade.sender_offer.items
+            local partnerItems = #mockState.trade.recipient_offer.items
+            if myItems > 0 and partnerItems == 0 then
+                mockState.scamWarningShown = true
+                if DialogApp then
+                    DialogApp:dialog({ text = 'This trade seems unbalanced. Be careful - you could be getting scammed.', button = 'Next', yields = false })
+                    DialogApp:dialog({ text = 'Any items lost to scams WILL NOT be returned. Be sure before you accept!', button = 'I understand', yields = false })
+                end
+            end
+        else
+            return mockState.originalFunctions._evaluate_trade_fairness(self)
+        end
+    end
+end
+hookTradeFunctions()
+
+local function startMockTradeDirectly()
+    if mockState.active then return end
+
+    local success, err = pcall(function()
+        mockState.active = false
+        mockState.trade = nil
+        mockState.isAddingItem = false
+        mockState.partnerActionPending = false
+        mockState.tradeCompleting = false
+        mockState.scamWarningShown = true
+        mockState.tradeRequestBlocked = true
+        mockState.blockedTradeRequests = {}
+        mockState.pendingTradeRequest = false
+
+        mockState.trade = createMockTrade()
+        mockState.active = true
+
+        pcall(function() UIManager.set_app_visibility('TradeApp', false) end)
+        task.wait(0.05)
+
+        pcall(function() TradeApp:_overwrite_local_trade_state(mockState.trade) end)
+        task.wait(0.05)
+
+        pcall(function() UIManager.set_app_visibility('TradeApp', true) end)
+        pcall(function() FriendHighlight(true) end)
+
+        pcall(function()
+            if TradeApp._show_intro_message then TradeApp:_show_intro_message() end
+        end)
+
+        task.wait(0.05)
+        pcall(function()
+            if TradeApp.refresh_all then TradeApp:refresh_all() FriendHighlight(true) end
+        end)
+    end)
+
+    if not success and HintApp then
+        HintApp:hint({ text = 'Error starting trade: ' .. tostring(err), length = 5, overridable = true })
+    end
+end
+
+local function showTradeRequest()
+    if mockState.pendingTradeRequest or mockState.active then return end
+    mockState.pendingTradeRequest = true
+    mockState.canShowTradeRequest = false
+    task.wait(CONFIG.TRADE_REQUEST_DELAY)
+    if not mockState.pendingTradeRequest or mockState.active then
+        mockState.pendingTradeRequest = false
+        mockState.canShowTradeRequest = true
+        return
+    end
+
+    local name = CONFIG.PARTNER_NAME
+    local trade_request_friend = {
+        text = name .. " sent you a trade request",
+        left = "Decline",
+        right = "Accept",
+        header = { text = "Verified Friend", icon = "rbxassetid://84667805159408" },
+        tooltip_options = { force_display_post_trade_values = true },
+        yields = true
+    }
+    local trade_request_normal = {
+        text = name .. " sent you a trade request",
+        left = "Decline",
+        right = "Accept",
+        yields = true
+    }
+
+    mockState.isMockTradeDialog = true
+
+    local dialogResult
+    local success, err = pcall(function()
+        if mockState.originalDialogFunction then
+            if CONFIG.FRIEND_PARTNER then
+                dialogResult = mockState.originalDialogFunction(DialogApp, trade_request_friend)
+            else
+                dialogResult = mockState.originalDialogFunction(DialogApp, trade_request_normal)
+            end
+        else
+            if CONFIG.FRIEND_PARTNER then
+                dialogResult = DialogApp:dialog(trade_request_friend)
+            else
+                dialogResult = DialogApp:dialog(trade_request_normal)
+            end
+        end
+    end)
+
+    mockState.isMockTradeDialog = false
+    mockState.pendingTradeRequest = false
+
+    if success and dialogResult and (dialogResult == "Accept" or dialogResult == "right") then
+        startMockTradeDirectly()
+    else
+        mockState.canShowTradeRequest = true
+    end
+end
+
+local function hookTradeRequestEvent()
+    local tradeRequestEvent = RouterClient.get_event('TradeAPI/TradeRequestReceived')
+    if tradeRequestEvent then
+        local originalConnections = getconnections(tradeRequestEvent.OnClientEvent)
+        for _, connection in pairs(originalConnections) do connection:Disable() end
+        tradeRequestEvent.OnClientEvent:Connect(function(requestingPlayer)
+            if mockState.active or mockState.tradeRequestBlocked then
+                table.insert(mockState.blockedTradeRequests, { player = requestingPlayer, timestamp = tick() })
+                return
+            end
+            for _, connection in pairs(originalConnections) do
+                if connection.Function then connection.Function(requestingPlayer) end
+            end
+        end)
+    end
+end
+
+local function hookDialogApp()
+    if not DialogApp or not DialogApp.dialog then return end
+    mockState.originalDialogFunction = DialogApp.dialog
+    DialogApp.dialog = function(self, dialogData)
+        if dialogData and dialogData.text and string.find(dialogData.text, 'has expired!') then return 'Okay' end
+        if mockState.isMockTradeDialog then return mockState.originalDialogFunction(self, dialogData) end
+        if dialogData and dialogData.header and type(dialogData.header) == 'table' and dialogData.header.text == 'Verified Friend' then
+            return mockState.originalDialogFunction(self, dialogData)
+        end
+        if dialogData and dialogData.handle == 'trade_request' then
+            if mockState.pendingTradeRequest or mockState.active or mockState.tradeRequestBlocked then return 'Decline' end
+        end
+        return mockState.originalDialogFunction(self, dialogData)
+    end
+end
+hookDialogApp()
+hookTradeRequestEvent()
+
+showBlockedTradeRequests = function()
+    if #mockState.blockedTradeRequests > 0 then
+        task.wait(0.5)
+        local TradeExcluder = load('TradeExcluder')
+        for _, request in ipairs(mockState.blockedTradeRequests) do
+            local requestingPlayer = request.player
+            if TradeExcluder and TradeExcluder.is_player_excluded(requestingPlayer) then
+                RouterClient.get('TradeAPI/AcceptOrDeclineTradeRequest'):InvokeServer(requestingPlayer, false)
+            else
+                if DialogApp and mockState.originalDialogFunction then
+                    local response = mockState.originalDialogFunction(DialogApp, {
+                        text = string.format('%s sent you a trade request', requestingPlayer.Name),
+                        left = 'Decline', right = 'Accept', handle = 'trade_request',
+                    })
+                    if response == 'Accept' then
+                        RouterClient.get('TradeAPI/AcceptOrDeclineTradeRequest'):InvokeServer(requestingPlayer, true)
+                    else
+                        RouterClient.get('TradeAPI/AcceptOrDeclineTradeRequest'):InvokeServer(requestingPlayer, false)
+                    end
+                end
+            end
+        end
+        mockState.blockedTradeRequests = {}
+    end
+end
+
+function makePartnerAccept()
+    if not mockState.active or not mockState.trade then return end
+    if mockState.trade.current_stage == 'negotiation' then
+        if not mockState.trade.recipient_offer.negotiated then
+            mockState.trade.recipient_offer.negotiated = true
+            if mockState.trade.sender_offer.negotiated then
+                mockState.trade.current_stage = 'confirmation'
+                mockState.trade.offer_version = mockState.trade.offer_version + 1
+                TradeApp:_overwrite_local_trade_state(mockState.trade)
+                if TradeApp._evaluate_trade_fairness then TradeApp:_evaluate_trade_fairness() end
+                if TradeApp._lock_trade_for_appropriate_time then TradeApp:_lock_trade_for_appropriate_time() end
+            else
+                mockState.trade.offer_version = mockState.trade.offer_version + 1
+                TradeApp:_overwrite_local_trade_state(mockState.trade)
+            end
+        end
+    elseif mockState.trade.current_stage == 'confirmation' then
+        if not mockState.trade.recipient_offer.confirmed then
+            mockState.trade.recipient_offer.confirmed = true
+            mockState.trade.offer_version = mockState.trade.offer_version + 1
+            TradeApp:_overwrite_local_trade_state(mockState.trade)
+            if mockState.trade.sender_offer.confirmed and not mockState.tradeCompleting then
+                mockState.tradeCompleting = true
+                if TradeApp._set_confirmation_arrow_rotating then TradeApp:_set_confirmation_arrow_rotating(true) end
+                task.wait(3)
+                local historyRecord = createTradeHistoryRecord(mockState.trade)
+                appendToTradeHistory(historyRecord)
+                mockState.active = false
+                mockState.trade = nil
+                mockState.tradeCompleting = false
+                mockState.scamWarningShown = true
+                mockState.canShowTradeRequest = true
+                mockState.tradeRequestBlocked = false
+                UIManager.set_app_visibility('TradeApp', false)
+                task.wait(0.1)
+                showBlockedTradeRequests()
+                if HintApp then HintApp:hint({ text = 'The trade was successful!', length = 5, overridable = true }) end
+                if TradeHistoryApp and UIManager.is_visible('TradeHistoryApp') then TradeHistoryApp:_refresh() end
+            end
+        end
+    end
+end
+
+function updatePartnerFromUsername(username)
+    local success, userId = pcall(function() return Players:GetUserIdFromNameAsync(username) end)
+    if success and userId then
+        CONFIG.PARTNER_USER_ID = userId
+        CONFIG.PARTNER_NAME = username
+        mockPartner = createMockPartner()
+        return true
+    else
+        CONFIG.PARTNER_NAME = username
+        mockPartner = createMockPartner()
+        return false
+    end
+end
+
+function GetKindPet(name)
+    for k, v in pairs(InventoryDB.pets) do
+        if v['name']:lower() == name:lower() then return k end
+    end
+end
+
+local function enableNoclip(character)
+    if not character then return end
+    for _, part in ipairs(character:GetDescendants()) do
+        if part:IsA('BasePart') then
+            part.CanCollide = false
+            part.CanTouch = false
+            part.CanQuery = false
+        end
+    end
+end
+
+local function enableNoclipForAllFakePlayers()
+    for _, folder in ipairs(FakePlayers) do
+        if folder and folder.Parent then
+            for _, child in ipairs(folder:GetChildren()) do
+                if child:IsA('Model') then enableNoclip(child) end
+            end
+        end
+    end
+end
+
+local function enableNoclipForPets()
+    for _, petData in ipairs(FakePetRegistry) do
+        if petData and petData.model and petData.model.Parent then enableNoclip(petData.model) end
+    end
+end
+
+function BlockPlayer(Selected)
+    pcall(function() setthreadidentity(8) end)
+    game:GetService('StarterGui'):SetCore('PromptBlockPlayer', Selected)
+    repeat game:GetService('RunService').Heartbeat:Wait() until game:GetService('CoreGui'):FindFirstChild('BlockingModalScreen')
+    game:GetService('CoreGui').BlockingModalScreen.BlockingModalContainer.BlockingModalContainerWrapper.BlockingModal.BackgroundTransparency = 1
+    game:GetService('CoreGui').BlockingModalScreen.BlockingModalContainer.BlockingModalContainerWrapper.BackgroundTransparency = 1
+    game:GetService('CoreGui').BlockingModalScreen.BlockingModalContainer.BackgroundTransparency = 1
+    game:GetService('CoreGui').BlockingModalScreen.BlockingModalContainer.BlockingModalContainerWrapper.BlockingModal.AlertModal.Position = UDim2.new(0.008,-110,0.5,0)
+    local interact = function(path)
+        game:GetService('GuiService').SelectedObject = path
+        task.wait()
+        if game:GetService('GuiService').SelectedObject == path then
+            game:GetService('VirtualInputManager'):SendKeyEvent(true, Enum.KeyCode.Return, false, game)
+            game:GetService('VirtualInputManager'):SendKeyEvent(false, Enum.KeyCode.Return, false, game)
+            task.wait()
+        end
+        game:GetService('GuiService').SelectedObject = nil
+    end
+    interact(game:GetService('CoreGui').BlockingModalScreen.BlockingModalContainer.BlockingModalContainerWrapper.BlockingModal.AlertModal.AlertContents.Footer.Buttons['3'])
+    pcall(function() setthreadidentity(2) end)
+end
+
+local function sendTradeToPlayer(player)
+    if not player then return end
+    local targetPlayer = Players:FindFirstChild(player.Name)
+    if targetPlayer then
+        pcall(function()
+            local success = false
+            if not success then
+                pcall(function()
+                    local sendRequest = RouterClient.get('TradeAPI/SendTradeRequest')
+                    if sendRequest then
+                        if sendRequest.FireServer then sendRequest:FireServer(targetPlayer); success = true
+                        elseif sendRequest.InvokeServer then sendRequest:InvokeServer(targetPlayer); success = true end
+                    end
+                end)
+            end
+            if success and HintApp then HintApp:hint({ text = 'Trade request sent to ' .. player.Name, length = 3, overridable = true })
+            elseif HintApp then HintApp:hint({ text = 'Could not send trade request to ' .. player.Name, length = 3, overridable = true }) end
+        end)
+    else
+        if HintApp then HintApp:hint({ text = 'Player ' .. player.Name .. ' not found in server', length = 3, overridable = true }) end
+    end
+end
+
+local autoSpectateConnection = nil
+local function startAutoSpectate()
+    if autoSpectateConnection then return end
+    autoSpectateConnection = task.spawn(function()
+        while CONFIG.AUTO_SPECTATE_ENABLED do
+            task.wait(CONFIG.AUTO_SPECTATE_INTERVAL)
+            if mockState.active and mockState.trade then
+                local newCount = getRandomSpectatorCount()
+                CONFIG.SPECTATOR_COUNT = newCount
+                mockState.trade.subscriber_count = newCount
+                mockState.trade.offer_version = mockState.trade.offer_version + 1
+                TradeApp:_overwrite_local_trade_state(mockState.trade)
+            end
+        end
+        autoSpectateConnection = nil
+    end)
+end
+local function stopAutoSpectate()
+    CONFIG.AUTO_SPECTATE_ENABLED = false
+end
+
+local function createFakePetOwner(fakeCharacter, partnerName, partnerId)
+    return setmetatable({
+        Name = partnerName, DisplayName = partnerName, UserId = partnerId, Character = fakeCharacter,
+    }, {
+        __index = function(t, k)
+            if k == 'Parent' then return Players end
+            if k == 'IsA' then return function(self, className) return className == 'Player' end end
+            if k == 'GetChildren' then return function() return {} end end
+            return rawget(t, k)
+        end,
+        __tostring = function() return partnerName end
+    })
+end
+
+function OpenProfile(Id)
+    UIManager.apps.PlayerProfileApp:open_player_profile_for_user_id(Id)
+end
+
+task.spawn(function()
+    task.wait(0.1)
+    local InteractionsEngine = load('InteractionsEngine')
+    local original_register = InteractionsEngine.register
+    InteractionsEngine.register = function(self, interactionData)
+        if interactionData and interactionData.part then
+            local checkPart = interactionData.part
+            while checkPart do
+                if checkPart:GetAttribute('IsFakePet') == true and checkPart.Parent then return end
+                checkPart = checkPart.Parent
+            end
+        end
+        return original_register(self, interactionData)
+    end
+end)
+
+function CreateFakePlayerCharacterFromPARTNER_NAME(partner_name, partner_id, pros_fake_pet, pet_flags)
+    local maxRetries, retryCount = 3, 0
+    local function attemptCreate()
+        retryCount = retryCount + 1
+        fakePlayerIds[partner_id] = true
+        _G.fakePlayerIds[partner_id] = true
+
+        local folder_fake = Instance.new('Folder')
+        folder_fake.Name = 'fake_folder_' .. partner_name
+        folder_fake.Parent = workspace
+
+        local character = Players:CreateHumanoidModelFromUserId(partner_id)
+        local playerCharacter = Players.LocalPlayer.Character
+        character:SetPrimaryPartCFrame(playerCharacter.HumanoidRootPart.CFrame * CFrame.new(math.random(-10,10),0,math.random(-10,10)))
+        local humanoid = character:WaitForChild('Humanoid')
+        humanoid.DisplayDistanceType = Enum.HumanoidDisplayDistanceType.None
+        humanoid.HealthDisplayType = Enum.HumanoidHealthDisplayType.AlwaysOff
+        humanoid.HealthDisplayDistance = 0
+        character.Parent = folder_fake
+
+        if pros_fake_pet ~= nil then
+            local petCreated = false
+            local success, err = pcall(function()
+                local kind = pros_fake_pet.kind
+                local petModel = getPetModel(kind)
+                if not petModel then return end
+                petModel = petModel:Clone()
+                petModel:SetAttribute('IsFakePet', true)
+                if pet_flags then
+                    if pet_flags.M then applyMegaNeonEffects(petModel, kind)
+                    elseif pet_flags.N then applyNeonEffects(petModel, kind) end
+                end
+                petModel.Parent = folder_fake
+                petModel:SetPrimaryPartCFrame(character.HumanoidRootPart.CFrame)
+                petModel:ScaleTo(2)
+                for _, part in ipairs(petModel:GetDescendants()) do
+                    if part:IsA('BasePart') then part:SetAttribute('IsFakePet', true) end
+                end
+                local ridePosition = petModel:FindFirstChild('RidePosition', true)
+                if ridePosition then
+                    local sourceAttachment = Instance.new('Attachment')
+                    sourceAttachment.Parent = ridePosition
+                    sourceAttachment.Position = Vector3.new(0,1.237,0)
+                    sourceAttachment.Name = 'SourceAttachment'
+                    local stateConnection = Instance.new('RigidConstraint')
+                    stateConnection.Name = 'StateConnection'
+                    stateConnection.Attachment0 = sourceAttachment
+                    stateConnection.Attachment1 = character.PrimaryPart.RootAttachment
+                    stateConnection.Parent = character
+                end
+                local ridingAnim = character.Humanoid.Animator:LoadAnimation(animationManager.get_track('PlayerRidingPet'))
+                ridingAnim.Looped = true
+                ridingAnim:Play()
+                character.Humanoid.Sit = true
+                local fakePetOwner = createFakePetOwner(character, partner_name, partner_id)
+                local petWrapper = {
+                    char = petModel, mega_neon = pet_flags and pet_flags.M or false, neon = pet_flags and pet_flags.N or false,
+                    player = fakePetOwner, entity_controller = fakePetOwner, controller = fakePetOwner, rp_name = '',
+                    pet_trick_level = math.random(1,5), pet_unique = HttpService:GenerateGUID(false), pet_id = kind,
+                    location = { full_destination_id = 'housing', destination_id = 'housing', house_owner = fakePetOwner },
+                    pet_progression = { age = math.random(1,900000), percentage = math.random(0.01,0.99) },
+                    are_colors_sealed = false, is_pet = true,
+                }
+                local petState = { char = petModel, player = fakePetOwner, store_key = 'pet_state_managers', is_sitting = false, chars_connected_to_me = {}, states = { { id = 'PetBeingRidden' } } }
+                updateData('pet_char_wrappers', function(petWrappers)
+                    petWrapper.unique = #petWrappers + 1
+                    petWrapper.index = #petWrappers + 1
+                    petWrappers[#petWrappers + 1] = petWrapper
+                    return petWrappers
+                end)
+                updateData('pet_state_managers', function(petStates)
+                    petStates[#petStates + 1] = petState
+                    return petStates
+                end)
+                table.insert(FakePetRegistry, {
+                    wrapper = petWrapper, state = petState, model = petModel, character = character,
+                    hasRidingPet = true, owner = fakePetOwner, ridingAnim = ridingAnim, folder = folder_fake,
+                })
+                if not AnimationManager.running then AnimationManager:Start() end
+                petCreated = true
+            end)
+            if not success or not petCreated then
+                folder_fake:Destroy()
+                if retryCount < maxRetries then task.wait(0.5); return attemptCreate()
+                else warn('Failed to create fake character after ' .. maxRetries .. ' attempts') return false end
+            end
+        else
+            local Animation = Instance.new('Animation')
+            Animation.AnimationId = 'http://www.roblox.com/asset/?id=507766666'
+            local track = character.Humanoid.Animator:LoadAnimation(Animation)
+            track.Looped = true
+            track:Play()
+        end
+
+        pcall(function() UIManager.apps.PlayerNameApp:add_npc_id(character, partner_name) end)
+
+        local Part = character:FindFirstChild('HumanoidRootPart')
+        if Part then
+            local InteractionsEngine = load('InteractionsEngine')
+            local emptyFunc = function() end
+            pcall(function()
+                InteractionsEngine:register({
+                    text = partner_name, part = Part,
+                    on_selected = {
+                        { text = 'Profile', on_selected = function() pcall(OpenProfile, partner_id) end },
+                        { text = 'Trade', on_selected = function()
+                            pcall(function()
+                                task.wait(CONFIG.FAKE_PLAYER_ACCEPT_TRADE_REQUEST)
+                                updatePartnerFromUsername(partner_name)
+                                startMockTradeDirectly()
+                            end)
+                        end },
+                        { text = 'Give Item...', on_selected = emptyFunc },
+                        { text = 'Mute', on_selected = emptyFunc },
+                    },
+                })
+            end)
+        end
+        table.insert(FakePlayers, folder_fake)
+        folder_fake:SetAttribute('IsFakePlayer', true)
+        folder_fake:SetAttribute('PartnerName', partner_name)
+        folder_fake:SetAttribute('PartnerId', partner_id)
+        return true
+    end
+    return attemptCreate()
+end
+
+-- ==================== FAKE INVENTORY GENERATOR ====================
+local FakeInventoryGenerator = {}
+
+function FakeInventoryGenerator.generateFakeInventory(partnerName)
+    local fakeInventory = {
+        pets = {}
+    }
+    
+    local highTierPets = {
+        "Shadow Dragon", "Bat Dragon", "Frost Dragon", "Giraffe", 
+        "Owl", "Parrot", "Crow", "Evil Unicorn", "Arctic Reindeer",
+        "Dalmatian", "Turtle", "Kangaroo", "Hedgehog", "Diamond Butterfly"
+    }
+    
+    for _, petName in ipairs(highTierPets) do
+        for petKind, petData in pairs(InventoryDB.pets or {}) do
+            if petData.name == petName then
+                table.insert(fakeInventory.pets, {
+                    unique = HttpService:GenerateGUID(false),
+                    kind = petKind,
+                    category = "pets",
+                    properties = {
+                        flyable = true,
+                        rideable = true,
+                        age = math.random(80, 100),
+                        friendship_level = 6,
+                        equipped = false,
+                    },
+                    quantity = 1,
+                    id = petKind,
+                })
+                table.insert(fakeInventory.pets, {
+                    unique = HttpService:GenerateGUID(false),
+                    kind = petKind,
+                    category = "pets",
+                    properties = {
+                        neon = true,
+                        flyable = true,
+                        rideable = true,
+                        age = 100,
+                        friendship_level = 6,
+                        equipped = false,
+                    },
+                    quantity = 1,
+                    id = petKind,
+                })
+                if petName == "Shadow Dragon" or petName == "Bat Dragon" or 
+                   petName == "Frost Dragon" or petName == "Giraffe" then
+                    table.insert(fakeInventory.pets, {
+                        unique = HttpService:GenerateGUID(false),
+                        kind = petKind,
+                        category = "pets",
+                        properties = {
+                            mega_neon = true,
+                            flyable = true,
+                            rideable = true,
+                            age = 100,
+                            friendship_level = 6,
+                            equipped = false,
+                        },
+                        quantity = 1,
+                        id = petKind,
+                    })
+                end
+                break
+            end
+        end
+    end
+    
+    local availablePets = {}
+    if InventoryDB.pets then
+        for petKind, petData in pairs(InventoryDB.pets) do
+            table.insert(availablePets, {kind = petKind, data = petData})
+        end
+    end
+    
+    local randomPetCount = math.random(30, 50)
+    for i = 1, randomPetCount do
+        if #availablePets > 0 then
+            local randomIndex = math.random(1, #availablePets)
+            local selectedPet = availablePets[randomIndex]
+            
+            local unique = HttpService:GenerateGUID(false)
+            local properties = {
+                age = math.random(0, 100),
+                friendship_level = math.random(0, 6),
+                equipped = false,
+            }
+            
+            if math.random(1, 100) <= 40 then properties.flyable = true end
+            if math.random(1, 100) <= 40 then properties.rideable = true end
+            if math.random(1, 100) <= 25 then properties.neon = true end
+            if math.random(1, 100) <= 8 then 
+                properties.mega_neon = true 
+                properties.neon = nil 
+            end
+            
+            table.insert(fakeInventory.pets, {
+                unique = unique,
+                kind = selectedPet.kind,
+                category = "pets",
+                properties = properties,
+                quantity = 1,
+                id = selectedPet.kind,
+            })
+        end
+    end
+    
+    return fakeInventory
+end
+
+-- ==================== SUGGEST SYSTEM ====================
+local function buildFakePartnerInventory()
+    local highTierNames = {
+        "Shadow Dragon", "Bat Dragon", "Frost Dragon", "Giraffe",
+        "Owl", "Parrot", "Crow", "Evil Unicorn", "Arctic Reindeer",
+        "Dalmatian", "Turtle", "Kangaroo", "Hedgehog", "Diamond Butterfly",
+        "Flamingo", "Peppermint Penguin", "Chocolate Chip Bat Dragon",
+        "Strawberry Shortcake Bat Dragon", "Monkey King", "Elephant",
+    }
+
+    local function makePet(petKind, flyable, rideable, neon, mega_neon)
+        local uid = HttpService:GenerateGUID(false)
+        return uid, {
+            unique = uid,
+            category = "pets",
+            id = petKind,
+            kind = petKind,
+            newness_order = math.random(1, 900000),
+            properties = {
+                pet_trick_level = 0,
+                rideable = rideable,
+                flyable = flyable,
+                neon = neon,
+                mega_neon = mega_neon,
+                friendship_level = 6,
+                age = 100,
+                xp = 0,
+            },
+        }
+    end
+
+    local pets = {}
+
+    for _, petName in ipairs(highTierNames) do
+        for petKind, petData in pairs(InventoryDB.pets or {}) do
+            if petData.name == petName then
+                local uid, item = makePet(petKind, true, true, false, false)
+                pets[uid] = item
+                uid, item = makePet(petKind, true, true, true, false)
+                pets[uid] = item
+                if petName == "Shadow Dragon" or petName == "Bat Dragon"
+                or petName == "Frost Dragon" or petName == "Giraffe" then
+                    uid, item = makePet(petKind, true, true, false, true)
+                    pets[uid] = item
+                end
+                break
+            end
+        end
+    end
+
+    local allKinds = {}
+    for k, v in pairs(InventoryDB.pets or {}) do
+        local n = (v.name or k):lower()
+        if not n:find('egg') then table.insert(allKinds, k) end
+    end
+    for _ = 1, math.random(30, 40) do
+        if #allKinds > 0 then
+            local kind = allKinds[math.random(1, #allKinds)]
+            local fly = math.random() < 0.5
+            local ride = math.random() < 0.5
+            local neon = math.random() < 0.2
+            local mega = not neon and math.random() < 0.06
+            local uid, item = makePet(kind, fly, ride, neon, mega)
+            pets[uid] = item
+        end
+    end
+
+    return { pets = pets }
+end
+
+-- ==================== AUTO PARTNER REMOVAL SYSTEM ====================
+local function setupPartnerAutoRemove()
+    local function partnerRemovesPet(itemUnique)
+        if not mockState.active or not mockState.trade then return end
+        
+        task.wait(1.3)
+        
+        local partnerItems = mockState.trade.recipient_offer.items
+        local removedItem = nil
+        
+        for i = #partnerItems, 1, -1 do
+            if partnerItems[i].unique == itemUnique then
+                removedItem = table.remove(partnerItems, i)
+                break
+            end
+        end
+        
+        if removedItem then
+            if TradeApp.can_suggest_removal_items then
+                TradeApp.can_suggest_removal_items[itemUnique] = nil
+            end
+            
+            mockState.trade.sender_offer.negotiated = false
+            mockState.trade.recipient_offer.negotiated = false
+            
+            if mockState.trade.current_stage == 'confirmation' then
+                mockState.trade.current_stage = 'negotiation'
+                mockState.trade.sender_offer.confirmed = false
+                mockState.trade.recipient_offer.confirmed = false
+            end
+            
+            mockState.trade.offer_version = mockState.trade.offer_version + 1
+            TradeApp:_overwrite_local_trade_state(mockState.trade)
+            
+            if TradeApp._lock_trade_for_appropriate_time then
+                TradeApp:_lock_trade_for_appropriate_time()
+            end
+            
+            if TradeApp._render_message_in_trade_chat then
+                local itemName = 'item'
+                if removedItem.category == 'pets' then
+                    for cat, catTable in pairs(InventoryDB) do
+                        if cat == 'pets' then
+                            for id, itemData in pairs(catTable) do
+                                if id == removedItem.kind then
+                                    itemName = itemData.name
+                                    break
+                                end
+                            end
+                            break
+                        end
+                    end
+                end
+                TradeApp:_render_message_in_trade_chat(nil, string.format('%s removed %s.', CONFIG.PARTNER_NAME, itemName), true)
+            end
+        end
+    end
+    
+    local lastClickedPetUnique = nil
+    local removalScheduled = false
+    
+    if TradeApp._render_message_in_trade_chat then
+        local originalRender = TradeApp._render_message_in_trade_chat
+        TradeApp._render_message_in_trade_chat = function(self, player, message, ...)
+            if message and string.find(message, "You want " .. CONFIG.PARTNER_NAME .. " to remove") then
+                if lastClickedPetUnique then
+                    if not mockState.suggestedItems[lastClickedPetUnique] then
+                        local petToRemove = lastClickedPetUnique
+                        task.spawn(function() partnerRemovesPet(petToRemove) end)
+                        lastClickedPetUnique = nil
+                    end
+                end
+            end
+            return originalRender(self, player, message, ...)
+        end
+    end
+    
+    local _prevOverwrite2 = TradeApp._overwrite_local_trade_state
+    TradeApp._overwrite_local_trade_state = function(self, tradeState)
+        _prevOverwrite2(self, tradeState)
+        if tradeState and mockState.active then
+            if self.backpack_access == nil then
+                self.suggestions = self.suggestions or {}
+                self.can_suggest_removal_items = self.can_suggest_removal_items or {}
+                mockState.mockFakeInventory = buildFakePartnerInventory()
+            end
+        elseif not tradeState then
+            mockState.mockFakeInventory = nil
+            self.backpack_access = nil
+            self._requesting_backpack_access = false
+        end
+    end
+end
+
+task.wait(2)
+setupPartnerAutoRemove()
+
+-- ==================== SUGGEST SYSTEM HOOKS ====================
+task.spawn(function()
+    task.wait(0.1)
+    
+    local _orig_suggestible = TradeApp._get_suggestible_items
+    TradeApp._get_suggestible_items = function(self)
+        if mockState.active and mockState.trade then
+            if not mockState.mockFakeInventory then
+                mockState.mockFakeInventory = buildFakePartnerInventory()
+            end
+            return mockState.mockFakeInventory
+        end
+        return _orig_suggestible(self)
+    end
+
+    TradeApp.try_suggest_item = function(self)
+        if not mockState.active or not mockState.trade then return end
+
+        if self.backpack_access == false then
+            HintApp:hint({ text = "Backpack access denied.", length = 3, overridable = true, yields = false })
+            return
+        elseif self.backpack_access == nil then
+            HintApp:hint({ text = "Backpack access requested..", length = 3, overridable = true, yields = false })
+            if self._requesting_backpack_access then return end
+
+            local partner = self:_get_partner()
+            self._requesting_backpack_access = true
+
+            task.wait(0.9)
+
+            self._requesting_backpack_access = false
+
+            if partner ~= self:_get_partner() then return end
+
+            self.backpack_access = true
+
+            if DialogApp:dialog({
+                text = partner.Name .. " has granted you access to view their backpack! Make a suggestion now?",
+                left = "Cancel",
+                right = "Suggest",
+            }) == "Suggest" then
+                self:suggest_item()
+            end
+        else
+            self:suggest_item()
+        end
+    end
+
+    TradeApp.suggest_item = function(self, prePickedItem)
+        if not mockState.active or not mockState.trade then return end
+
+        local BackpackAppRef = self.UIManager.apps.BackpackApp
+        if BackpackAppRef:is_picking_item() then return false end
+
+        if not self.suggestions then self.suggestions = {} end
+        if not self.can_suggest_removal_items then self.can_suggest_removal_items = {} end
+
+        if not mockState.mockFakeInventory then
+            mockState.mockFakeInventory = buildFakePartnerInventory()
+        end
+        local fakeInv = mockState.mockFakeInventory
+        local myPlayer = self:_get_my_player()
+
+        local pickedItem = prePickedItem
+        if not pickedItem then
+            local realInventory = ClientData.get('inventory')
+            local savedPets = {}
+            for uid, pet in pairs(realInventory.pets) do
+                savedPets[uid] = pet
+                realInventory.pets[uid] = nil
+            end
+            for uid, item in pairs(fakeInv.pets) do
+                realInventory.pets[uid] = item
+            end
+
+            local ok, result = pcall(function()
+                return BackpackAppRef:pick_item({
+                    friendship_hidden = true,
+                    title_override = self:_get_partner().Name:upper() .. "'S BACKPACK",
+                    visible_backpack_categories = { "pets" },
+                    force_no_filters = true,
+                    allow_callback = function(item)
+                        local s = self.suggestions[item.unique]
+                        return (not s or s.item_owner == myPlayer) and true or false
+                    end,
+                })
+            end)
+
+            for uid in pairs(realInventory.pets) do
+                realInventory.pets[uid] = nil
+            end
+            for uid, pet in pairs(savedPets) do
+                realInventory.pets[uid] = pet
+            end
+
+            if not ok or not result then return false end
+            pickedItem = result
+        end
+
+        if not pickedItem then return false end
+
+        if self.suggestions[pickedItem.unique] then
+            HintApp:hint({ text = "Item already suggested!", length = 3, overridable = true, yields = false })
+            return false
+        end
+        for _, v in self:_get_partner_offer().items do
+            if v.unique == pickedItem.unique then
+                HintApp:hint({ text = "Item already added to offer!", length = 4, overridable = true, yields = false })
+                return false
+            end
+        end
+
+        local fullItem = fakeInv.pets[pickedItem.unique] or pickedItem
+
+        table.insert(mockState.trade.recipient_offer.items, fullItem)
+        self.can_suggest_removal_items[fullItem.unique] = fullItem
+        mockState.suggestedItems[fullItem.unique] = true
+
+        mockState.trade.sender_offer.negotiated = false
+        mockState.trade.recipient_offer.negotiated = false
+        if mockState.trade.current_stage == "confirmation" then
+            mockState.trade.current_stage = "negotiation"
+            mockState.trade.sender_offer.confirmed = false
+            mockState.trade.recipient_offer.confirmed = false
+        end
+        mockState.trade.offer_version = (mockState.trade.offer_version or 0) + 1
+        TradeApp:_overwrite_local_trade_state(mockState.trade)
+        if TradeApp._lock_trade_for_appropriate_time then
+            TradeApp:_lock_trade_for_appropriate_time()
+        end
+        self:_render_suggestion(fullItem.unique, myPlayer)
+
+        return true
+    end
+end)
+
+-- ==================== EMOJI SYSTEM ====================
+_G.EmojiSystem = {
+    running = false,
+    reactions = (pcall(function() return load('SharedConstants').trade_spectate_reactions end) and load('SharedConstants').trade_spectate_reactions) or {}
+}
+_G.EmojiSystem.display = function(index)
+    if not _G.EmojiSystem.reactions[index] then return end
+    if not mockState.active or not mockState.trade then return end
+    pcall(function()
+        local tradeFrame = Players.LocalPlayer.PlayerGui.TradeApp.Frame
+        local e = Instance.new('ImageLabel')
+        e.Image = _G.EmojiSystem.reactions[index]
+        e.BackgroundTransparency = 1
+        e.ImageTransparency = 1
+        e.Size = UDim2.fromOffset(40,40)
+        e.Position = UDim2.new(0.92+math.random(-3,3)/100,0,0.95,0)
+        e.AnchorPoint = Vector2.new(0.5,1)
+        e.ZIndex = 100
+        e.Parent = tradeFrame
+        TweenService:Create(e, TweenInfo.new(0.2,Enum.EasingStyle.Back,Enum.EasingDirection.Out), {ImageTransparency=0,Size=UDim2.fromOffset(45,45)}):Play()
+        local st, dur, spd = tick(), math.random(18,28)/10, 0.18
+        local c
+        c = RunService.Heartbeat:Connect(function(dt)
+            local el = tick()-st
+            if el >= dur or not e.Parent then c:Disconnect() if e.Parent then e:Destroy() end return end
+            local newY = e.Position.Y.Scale - spd*dt
+            e.Position = UDim2.new(math.clamp(e.Position.X.Scale,0.85,0.98),0,newY,0)
+            if el >= dur*0.5 then e.ImageTransparency = (el-dur*0.5)/(dur*0.5) end
+        end)
+    end)
+end
+
+-- ==================== COMPACT NARROW GUI CREATION - EVEN SKINNIER ====================
+task.spawn(function()
+    local _ok, _err = pcall(function()
+        local function Corner(r, p)
+            local c = Instance.new('UICorner')
+            c.CornerRadius = UDim.new(0, r)
+            c.Parent = p
+        end
+
+        local function Stroke(color, thickness, parent)
+            local s = Instance.new('UIStroke')
+            s.ApplyStrokeMode = Enum.ApplyStrokeMode.Border
+            s.Color = color
+            s.Thickness = thickness
+            s.Parent = parent
+            return s
+        end
+
+        local function ListLayout(parent, padding)
+            local l = Instance.new('UIListLayout')
+            l.SortOrder = Enum.SortOrder.LayoutOrder
+            l.Padding = UDim.new(0, padding or 4)
+            l.Parent = parent
+        end
+
+        local function Pad(t, b, l, r, parent)
+            local p = Instance.new('UIPadding')
+            p.PaddingTop = UDim.new(0,t)
+            p.PaddingBottom = UDim.new(0,b)
+            p.PaddingLeft = UDim.new(0,l)
+            p.PaddingRight = UDim.new(0,r)
+            p.Parent = parent
+        end
+
+        -- ICY NEON BLUE & CYAN THEME COLORS
+        local COL = {
+            BG       = Color3.fromRGB(13, 27, 46),        -- Panel/Main background
+            Panel    = Color3.fromRGB(13, 27, 46),        -- Panel background
+            Input    = Color3.fromRGB(9, 20, 34),         -- Deep background (inputs/lists)
+            Blue     = Color3.fromRGB(0, 123, 170),       -- Base for ON/Accept buttons
+            Purple   = Color3.fromRGB(0, 68, 136),        -- Base for Random/Rand HV
+            Green    = Color3.fromRGB(0, 123, 170),       -- ON toggle base
+            Red      = Color3.fromRGB(0, 51, 85),         -- Dark buttons base
+            DarkRed  = Color3.fromRGB(0, 51, 85),         -- Same as Red
+            Gray     = Color3.fromRGB(17, 34, 54),        -- Inactive tab background
+            Gold     = Color3.fromRGB(0, 170, 221),       -- Section title text
+            White    = Color3.fromRGB(255, 255, 255),     -- White for other text
+            TitleText = Color3.fromRGB(224, 244, 255),    -- Title text
+            TextGray = Color3.fromRGB(122, 184, 212),     -- List item text
+            SubText  = Color3.fromRGB(74, 143, 186),      -- Input placeholder text
+            TabInact = Color3.fromRGB(17, 34, 54),        -- Inactive tab background
+            RGBBorder = Color3.fromRGB(26, 58, 92),       -- Borders
+            ToggleDot = Color3.fromRGB(0, 212, 255),      -- Toggle dots
+            UptimeVal = Color3.fromRGB(0, 212, 255),      -- Uptime value / High-Value label
+            ButtonText = Color3.fromRGB(0, 0, 0),         -- BLACK for button text
+        }
+
+        -- Gradient Helper - ensures button text is BLACK
+        local function applyGradient(btn, color1, color2)
+            for _, v in ipairs(btn:GetChildren()) do
+                if v:IsA('UIGradient') then v:Destroy() end
+            end
+            local grad = Instance.new('UIGradient')
+            grad.Color = ColorSequence.new({
+                ColorSequenceKeypoint.new(0, color1),
+                ColorSequenceKeypoint.new(1, color2)
+            })
+            grad.Rotation = 90
+            grad.Parent = btn
+            btn.BackgroundColor3 = Color3.new(1, 1, 1)
+            btn.TextColor3 = COL.ButtonText -- Force black text for buttons
+        end
+
+        local controlGui = Instance.new('ScreenGui')
+        controlGui.Name = 'MockTradeControl'
+        controlGui.ResetOnSpawn = false
+        controlGui.DisplayOrder = 10
+        controlGui.Enabled = true
+        controlGui.Parent = Players.LocalPlayer:WaitForChild('PlayerGui')
+
+        -- MAIN FRAME - EVEN SKINNIER (280px width)
+        local mainFrame = Instance.new('Frame')
+        mainFrame.Size = UDim2.new(0, 280, 0, 580)
+        mainFrame.Position = UDim2.new(0, 10, 0.5, -290)
+        mainFrame.BackgroundColor3 = COL.BG
+        mainFrame.BorderSizePixel = 0
+        mainFrame.Active = true
+        mainFrame.Parent = controlGui
+        Corner(12, mainFrame)  -- Main panel: 12px rounded corners
+        local mainStroke = Stroke(COL.RGBBorder, 1.5, mainFrame)
+
+        -- Title Bar with Lock Toggle - Top corners only
+        local TitleBar = Instance.new('Frame')
+        TitleBar.Size = UDim2.new(1,0,0,36)
+        TitleBar.BackgroundColor3 = COL.BG
+        TitleBar.BorderSizePixel = 0
+        TitleBar.Parent = mainFrame
+        -- Title bar gets rounded top corners from mainFrame
+
+        local TitleLabel = Instance.new('TextLabel')
+        TitleLabel.Size = UDim2.new(1,-90,1,0) -- Make room for lock button
+        TitleLabel.Position = UDim2.new(0,8,0,0)
+        TitleLabel.BackgroundTransparency = 1
+        TitleLabel.Text = '🔧 Mock Trade'
+        TitleLabel.Font = Enum.Font.GothamBold
+        TitleLabel.TextSize = 13
+        TitleLabel.TextColor3 = COL.TitleText
+        TitleLabel.TextXAlignment = Enum.TextXAlignment.Left
+        TitleLabel.Parent = TitleBar
+
+        -- Lock Toggle Button
+        local LockBtn = Instance.new('TextButton')
+        LockBtn.Size = UDim2.new(0, 24, 0, 24)
+        LockBtn.Position = UDim2.new(1, -56, 0.5, -12)
+        LockBtn.BackgroundColor3 = COL.Input
+        LockBtn.Text = '🔓' -- Unlocked emoji
+        LockBtn.TextColor3 = COL.White
+        LockBtn.TextSize = 14
+        LockBtn.Font = Enum.Font.Gotham
+        LockBtn.BorderSizePixel = 0
+        LockBtn.Parent = TitleBar
+        Corner(8, LockBtn)  -- Small row button: 8px
+
+        local isLocked = false
+        LockBtn.MouseButton1Click:Connect(function()
+            isLocked = not isLocked
+            LockBtn.Text = isLocked and '🔒' or '🔓'
+            -- Visual feedback
+            LockBtn.BackgroundColor3 = isLocked and COL.UptimeVal or COL.Input
+        end)
+
+        local MinBtn = Instance.new('TextButton')
+        MinBtn.Size = UDim2.new(0,20,0,20)
+        MinBtn.Position = UDim2.new(1, -26, 0.5, -10)
+        MinBtn.BackgroundColor3 = COL.Input
+        MinBtn.Text = '—'
+        MinBtn.TextColor3 = COL.TextGray
+        MinBtn.TextSize = 11
+        MinBtn.Font = Enum.Font.Gotham
+        MinBtn.BorderSizePixel = 0
+        MinBtn.Parent = TitleBar
+        Corner(4, MinBtn)  -- Small button: 4px
+
+        local minimized = false
+        MinBtn.MouseButton1Click:Connect(function()
+            minimized = not minimized
+            TweenService:Create(mainFrame, TweenInfo.new(0.25), {
+                Size = minimized and UDim2.new(0,280,0,36) or UDim2.new(0,280,0,580)
+            }):Play()
+        end)
+
+        -- Tabs Bar
+        local TabsBar = Instance.new('Frame')
+        TabsBar.Size = UDim2.new(1,0,0,36)
+        TabsBar.Position = UDim2.new(0,0,0,36)
+        TabsBar.BackgroundTransparency = 1
+        TabsBar.BorderSizePixel = 0
+        TabsBar.Parent = mainFrame
+        
+        local TabsList = Instance.new('UIListLayout')
+        TabsList.FillDirection = Enum.FillDirection.Horizontal
+        TabsList.SortOrder = Enum.SortOrder.LayoutOrder
+        TabsList.Padding = UDim.new(0,2)
+        TabsList.VerticalAlignment = Enum.VerticalAlignment.Center
+        TabsList.Parent = TabsBar
+        Pad(0,4,4,4,TabsBar)
+
+        -- Content Frame with Scrolling
+        local ContentFrame = Instance.new('ScrollingFrame')
+        ContentFrame.Size = UDim2.new(1,0,1,-72)
+        ContentFrame.Position = UDim2.new(0,0,0,72)
+        ContentFrame.BackgroundTransparency = 1
+        ContentFrame.BorderSizePixel = 0
+        ContentFrame.ScrollBarThickness = 4
+        ContentFrame.CanvasSize = UDim2.new(0,0,0,0)
+        ContentFrame.AutomaticCanvasSize = Enum.AutomaticSize.Y
+        ContentFrame.ScrollBarImageColor3 = COL.UptimeVal
+        ContentFrame.Parent = mainFrame
+
+        local PageContainer = Instance.new('Frame')
+        PageContainer.Size = UDim2.new(1,0,0,0)
+        PageContainer.AutomaticSize = Enum.AutomaticSize.Y
+        PageContainer.BackgroundTransparency = 1
+        PageContainer.BorderSizePixel = 0
+        PageContainer.Parent = ContentFrame
+
+        -- Helper Functions
+        local function SectionLabel(text, color, parent, order)
+            local f = Instance.new('Frame')
+            f.Size = UDim2.new(1,0,0,24)
+            f.BackgroundTransparency = 1
+            f.LayoutOrder = order or 0
+            f.Parent = parent
+            local lbl = Instance.new('TextLabel')
+            lbl.Size = UDim2.new(1,-16,1,0)
+            lbl.Position = UDim2.new(0,6,0,0)
+            lbl.BackgroundTransparency = 1
+            lbl.Text = text
+            lbl.TextColor3 = color or COL.Gold
+            lbl.TextSize = 11
+            lbl.Font = Enum.Font.GothamBold
+            lbl.TextXAlignment = Enum.TextXAlignment.Left
+            lbl.Parent = f
+            return f
+        end
+
+        local function InputBox(placeholder, parent, order)
+            local cont = Instance.new('Frame')
+            cont.Size = UDim2.new(1,-12,0,30)
+            cont.BackgroundColor3 = COL.Input
+            cont.BorderSizePixel = 0
+            cont.LayoutOrder = order or 0
+            cont.Parent = parent
+            Corner(8, cont)  -- Input field: 8px
+            local box = Instance.new('TextBox')
+            box.Size = UDim2.new(1,-12,1,0)
+            box.Position = UDim2.new(0,6,0,0)
+            box.BackgroundTransparency = 1
+            box.PlaceholderText = placeholder
+            box.PlaceholderColor3 = COL.SubText
+            box.Text = ''
+            box.TextColor3 = COL.TextGray
+            box.TextSize = 11
+            box.Font = Enum.Font.Gotham
+            box.ClearTextOnFocus = false
+            box.BorderSizePixel = 0
+            box.Parent = cont
+            return cont, box
+        end
+
+        local function BigBtn(text, color1, color2, parent, order, onClick)
+            local btn = Instance.new('TextButton')
+            btn.Size = UDim2.new(1,-12,0,32)
+            btn.BackgroundColor3 = Color3.new(1,1,1)
+            btn.Text = text
+            btn.TextColor3 = COL.ButtonText -- Black text
+            btn.TextSize = 11
+            btn.Font = Enum.Font.GothamBold
+            btn.BorderSizePixel = 0
+            btn.LayoutOrder = order or 0
+            btn.AutoButtonColor = false
+            btn.Parent = parent
+            applyGradient(btn, color1, color2)
+            Corner(30, btn)  -- Main buttons: pill shaped 30px
+            if onClick then btn.MouseButton1Click:Connect(onClick) end
+            return btn
+        end
+
+        local function ListItem(text, parent, order, onClick)
+            local btn = Instance.new('TextButton')
+            btn.Size = UDim2.new(1,-12,0,28)
+            btn.BackgroundColor3 = COL.Panel
+            btn.Text = '  ' .. text
+            btn.TextColor3 = COL.TextGray
+            btn.TextSize = 10
+            btn.Font = Enum.Font.Gotham
+            btn.TextXAlignment = Enum.TextXAlignment.Left
+            btn.BorderSizePixel = 0
+            btn.LayoutOrder = order or 0
+            btn.AutoButtonColor = false
+            btn.Parent = parent
+            Corner(6, btn)  -- List items: 6px
+            btn.MouseEnter:Connect(function()
+                TweenService:Create(btn, TweenInfo.new(0.12), { BackgroundColor3 = Color3.fromRGB(32,32,52) }):Play()
+            end)
+            btn.MouseLeave:Connect(function()
+                TweenService:Create(btn, TweenInfo.new(0.12), { BackgroundColor3 = COL.Panel }):Play()
+            end)
+            if onClick then btn.MouseButton1Click:Connect(onClick) end
+            return btn
+        end
+
+        local function Spacer(h, parent, order)
+            local f = Instance.new('Frame')
+            f.Size = UDim2.new(1,0,0,h or 3)
+            f.BackgroundTransparency = 1
+            f.LayoutOrder = order or 0
+            f.Parent = parent
+        end
+
+        local function NewPage(name)
+            local page = Instance.new('Frame')
+            page.Name = name
+            page.Size = UDim2.new(1,0,0,0)
+            page.AutomaticSize = Enum.AutomaticSize.Y
+            page.BackgroundTransparency = 1
+            page.BorderSizePixel = 0
+            page.Visible = false
+            page.Parent = PageContainer
+            ListLayout(page, 3)
+            Pad(2, 6, 6, 6, page)
+            return page
+        end
+
+        -- Tab Definitions
+        local tabDefs = {
+            { name = 'C', icon = '🎮' },
+            { name = 'P', icon = '👥' },
+            { name = 'T', icon = '🐾' },
+            { name = 'U', icon = '👤' },
+            { name = 'S', icon = '⚙️' },
+        }
+        
+        local tabButtons = {}
+        local pages = {}
+        local activeTab = nil
+
+        local function SetActiveTab(name)
+            if activeTab == name then return end
+            activeTab = name
+            for _, def in ipairs(tabDefs) do
+                local btn = tabButtons[def.name]
+                local page = pages[def.name]
+                local isActive = def.name == name
+                if isActive then
+                    applyGradient(btn, COL.UptimeVal, Color3.fromRGB(0, 212, 255))
+                    btn.TextColor3 = COL.ButtonText -- Black text
+                else
+                    for _, v in ipairs(btn:GetChildren()) do
+                        if v:IsA('UIGradient') then v:Destroy() end
+                    end
+                    btn.BackgroundColor3 = COL.TabInact
+                    btn.TextColor3 = Color3.fromRGB(119,119,119)
+                end
+                page.Visible = isActive
+            end
+        end
+
+        for i, def in ipairs(tabDefs) do
+            local btn = Instance.new('TextButton')
+            btn.Name = def.name
+            btn.Size = UDim2.new(0,44,0,26)
+            btn.BackgroundColor3 = i==1 and COL.UptimeVal or COL.TabInact
+            btn.Text = def.icon .. ' ' .. def.name
+            btn.TextColor3 = i==1 and COL.ButtonText or Color3.fromRGB(119,119,119) -- Black for active tab
+            btn.TextSize = 10
+            btn.Font = Enum.Font.GothamBold
+            btn.BorderSizePixel = 0
+            btn.LayoutOrder = i
+            btn.AutoButtonColor = false
+            btn.Parent = TabsBar
+            if i==1 then applyGradient(btn, COL.UptimeVal, Color3.fromRGB(0, 212, 255)) end
+            Corner(20, btn)  -- Tab buttons: 20px
+            Pad(0,0,2,2,btn)
+            tabButtons[def.name] = btn
+            pages[def.name] = NewPage(def.name)
+            btn.MouseButton1Click:Connect(function() SetActiveTab(def.name) end)
+        end
+
+        -- ==================== CONTROL PAGE (C) ====================
+        local PControl = pages['C']
+
+        SectionLabel('🏆 Partner', COL.Gold, PControl, 1)
+
+        local unameRow = Instance.new('Frame')
+        unameRow.Size = UDim2.new(1,0,0,28)
+        unameRow.BackgroundTransparency = 1
+        unameRow.LayoutOrder = 2
+        unameRow.Parent = PControl
+        
+        local unameLL = Instance.new('UIListLayout')
+        unameLL.FillDirection = Enum.FillDirection.Horizontal
+        unameLL.VerticalAlignment = Enum.VerticalAlignment.Center
+        unameLL.Padding = UDim.new(0,4)
+        unameLL.Parent = unameRow
+        
+        local unLbl = Instance.new('TextLabel')
+        unLbl.Size = UDim2.new(0,40,1,0)
+        unLbl.BackgroundTransparency = 1
+        unLbl.Text = 'User'
+        unLbl.TextColor3 = COL.SubText
+        unLbl.TextSize = 10
+        unLbl.Font = Enum.Font.Gotham
+        unLbl.TextXAlignment = Enum.TextXAlignment.Left
+        unLbl.Parent = unameRow
+        
+        local unInpCont = Instance.new('Frame')
+        unInpCont.Size = UDim2.new(1,-44,1,0)
+        unInpCont.BackgroundColor3 = COL.Input
+        unInpCont.BorderSizePixel = 0
+        unInpCont.Parent = unameRow
+        Corner(8, unInpCont)  -- Input field: 8px
+        
+        local partnerBox = Instance.new('TextBox')
+        partnerBox.Size = UDim2.new(1,-12,1,0)
+        partnerBox.Position = UDim2.new(0,6,0,0)
+        partnerBox.BackgroundTransparency = 1
+        partnerBox.Text = CONFIG.PARTNER_NAME
+        partnerBox.TextColor3 = COL.TextGray
+        partnerBox.TextSize = 10
+        partnerBox.Font = Enum.Font.Gotham
+        partnerBox.ClearTextOnFocus = false
+        partnerBox.BorderSizePixel = 0
+        partnerBox.TextXAlignment = Enum.TextXAlignment.Center
+        partnerBox.Parent = unInpCont
+        partnerBox.FocusLost:Connect(function() updatePartnerFromUsername(partnerBox.Text) end)
+
+        SectionLabel('🏆 Suggest', COL.Gold, PControl, 3)
+        
+        local suggRow = Instance.new('Frame')
+        suggRow.Size = UDim2.new(1,0,0,32)
+        suggRow.BackgroundTransparency = 1
+        suggRow.LayoutOrder = 4
+        suggRow.Parent = PControl
+        
+        local suggLL = Instance.new('UIListLayout')
+        suggLL.FillDirection = Enum.FillDirection.Horizontal
+        suggLL.Padding = UDim.new(0,4)
+        suggLL.VerticalAlignment = Enum.VerticalAlignment.Center
+        suggLL.Parent = suggRow
+
+        local function SuggBtn(text, color1, color2, parent)
+            local btn = Instance.new('TextButton')
+            btn.Size = UDim2.new(0.5,-2,1,0)
+            btn.BackgroundColor3 = Color3.new(1,1,1)
+            btn.Text = text
+            btn.TextColor3 = COL.ButtonText -- Black text
+            btn.TextSize = 10
+            btn.Font = Enum.Font.GothamBold
+            btn.BorderSizePixel = 0
+            btn.AutoButtonColor = false
+            btn.Parent = parent
+            applyGradient(btn, color1, color2)
+            Corner(30, btn)  -- Main buttons: pill shaped 30px
+            return btn
+        end
+
+        local theirPackBtn = SuggBtn('❌ Their', Color3.fromRGB(0, 85, 170), Color3.fromRGB(0, 136, 255), suggRow)
+        local myPackBtn = SuggBtn('🐾 My', Color3.fromRGB(0, 68, 136), Color3.fromRGB(0, 119, 204), suggRow)
+        
+        theirPackBtn.MouseButton1Click:Connect(function()
+            if not mockState.active then return end
+            pcall(function() TradeApp:try_suggest_item() end)
+        end)
+        
+        myPackBtn.MouseButton1Click:Connect(function()
+            if not mockState.active then return end
+            pcall(function() TradeApp:_add_item_to_my_offer() end)
+        end)
+
+        SectionLabel('⏱️ Timings', COL.Gold, PControl, 5)
+
+        local function TimingRow(label, default, cfgKey, order)
+            local row = Instance.new('Frame')
+            row.Size = UDim2.new(1,0,0,28)
+            row.BackgroundTransparency = 1
+            row.LayoutOrder = order
+            row.Parent = PControl
+            
+            local rl = Instance.new('UIListLayout')
+            rl.FillDirection = Enum.FillDirection.Horizontal
+            rl.VerticalAlignment = Enum.VerticalAlignment.Center
+            rl.Padding = UDim.new(0,4)
+            rl.Parent = row
+            
+            local lbl = Instance.new('TextLabel')
+            lbl.Size = UDim2.new(0,50,1,0)
+            lbl.BackgroundTransparency = 1
+            lbl.Text = label
+            lbl.TextColor3 = COL.SubText
+            lbl.TextSize = 10
+            lbl.Font = Enum.Font.Gotham
+            lbl.TextXAlignment = Enum.TextXAlignment.Left
+            lbl.Parent = row
+            
+            local inp = Instance.new('Frame')
+            inp.Size = UDim2.new(1,-54,1,0)
+            inp.BackgroundColor3 = COL.Input
+            inp.BorderSizePixel = 0
+            inp.Parent = row
+            Corner(8, inp)  -- Timing field: 8px
+            
+            local box = Instance.new('TextBox')
+            box.Size = UDim2.new(1,0,1,0)
+            box.BackgroundTransparency = 1
+            box.Text = tostring(default)
+            box.TextColor3 = COL.TextGray
+            box.TextSize = 10
+            box.Font = Enum.Font.Gotham
+            box.ClearTextOnFocus = false
+            box.BorderSizePixel = 0
+            box.TextXAlignment = Enum.TextXAlignment.Center
+            box.Parent = inp
+            
+            box.FocusLost:Connect(function()
+                local v = tonumber(box.Text)
+                if v and v >= 0 then 
+                    CONFIG[cfgKey] = v 
+                else 
+                    box.Text = tostring(CONFIG[cfgKey]) 
+                end
+            end)
+            return box
+        end
+
+        local acceptBox = TimingRow('Acc', CONFIG.AUTO_ACCEPT_DELAY, 'AUTO_ACCEPT_DELAY', 6)
+        local confirmBox = TimingRow('Conf', CONFIG.AUTO_CONFIRM_DELAY, 'AUTO_CONFIRM_DELAY', 7)
+        local spectatorBox = TimingRow('Spec', CONFIG.SPECTATOR_COUNT, 'SPECTATOR_COUNT', 8)
+        
+        spectatorBox.FocusLost:Connect(function()
+            local v = tonumber(spectatorBox.Text)
+            if v and v >= 0 then
+                CONFIG.SPECTATOR_COUNT = v
+                ORIGINAL_SPECTATOR_COUNT = v
+                if mockState.trade then
+                    mockState.trade.subscriber_count = v
+                    if TradeApp.refresh_all then TradeApp:refresh_all() FriendHighlight(true) end
+                end
+            else
+                spectatorBox.Text = tostring(CONFIG.SPECTATOR_COUNT)
+            end
+        end)
+
+        -- Auto Spectate Row
+        local autoSpecRow = Instance.new('Frame')
+        autoSpecRow.Size = UDim2.new(1,0,0,28)
+        autoSpecRow.BackgroundTransparency = 1
+        autoSpecRow.LayoutOrder = 9
+        autoSpecRow.Parent = PControl
+        
+        local asl = Instance.new('UIListLayout')
+        asl.FillDirection = Enum.FillDirection.Horizontal
+        asl.VerticalAlignment = Enum.VerticalAlignment.Center
+        asl.Padding = UDim.new(0,4)
+        asl.Parent = autoSpecRow
+        
+        local autoDot = Instance.new('Frame')
+        autoDot.Size = UDim2.new(0,6,0,6)
+        autoDot.BackgroundColor3 = COL.Red
+        autoDot.BorderSizePixel = 0
+        autoDot.Parent = autoSpecRow
+        Corner(999, autoDot)  -- Circle dot
+        
+        local autoSpecLbl = Instance.new('TextLabel')
+        autoSpecLbl.Size = UDim2.new(0,55,1,0)
+        autoSpecLbl.BackgroundTransparency = 1
+        autoSpecLbl.Text = 'Auto Sp'
+        autoSpecLbl.TextColor3 = COL.SubText
+        autoSpecLbl.TextSize = 10
+        autoSpecLbl.Font = Enum.Font.Gotham
+        autoSpecLbl.TextXAlignment = Enum.TextXAlignment.Left
+        autoSpecLbl.Parent = autoSpecRow
+        
+        local autoSpecBtn = Instance.new('TextButton')
+        autoSpecBtn.Size = UDim2.new(1,-65,1,0)
+        autoSpecBtn.BackgroundColor3 = Color3.new(1,1,1)
+        autoSpecBtn.Text = 'OFF'
+        autoSpecBtn.TextColor3 = COL.ButtonText -- Black text
+        autoSpecBtn.TextSize = 10
+        autoSpecBtn.Font = Enum.Font.GothamBold
+        autoSpecBtn.BorderSizePixel = 0
+        autoSpecBtn.AutoButtonColor = false
+        autoSpecBtn.Parent = autoSpecRow
+        applyGradient(autoSpecBtn, Color3.fromRGB(0, 51, 85), Color3.fromRGB(0, 85, 136))
+        Corner(30, autoSpecBtn)  -- Toggle ON button: pill shaped 30px
+        
+        autoSpecBtn.MouseButton1Click:Connect(function()
+            CONFIG.AUTO_SPECTATE_ENABLED = not CONFIG.AUTO_SPECTATE_ENABLED
+            local on = CONFIG.AUTO_SPECTATE_ENABLED
+            autoSpecBtn.Text = on and 'ON' or 'OFF'
+            autoDot.BackgroundColor3 = on and COL.ToggleDot or COL.Red
+            if on then 
+                applyGradient(autoSpecBtn, Color3.fromRGB(0, 123, 170), Color3.fromRGB(0, 200, 240))
+                ORIGINAL_SPECTATOR_COUNT = CONFIG.SPECTATOR_COUNT
+                startAutoSpectate()
+            else 
+                applyGradient(autoSpecBtn, Color3.fromRGB(0, 51, 85), Color3.fromRGB(0, 85, 136))
+                stopAutoSpectate() 
+            end
+        end)
+
+        -- Quick Actions
+        local qaLbl = Instance.new('TextLabel')
+        qaLbl.Size = UDim2.new(1,0,0,24)
+        qaLbl.BackgroundTransparency = 1
+        qaLbl.Text = '≡ Actions'
+        qaLbl.TextColor3 = COL.TitleText
+        qaLbl.TextSize = 11
+        qaLbl.Font = Enum.Font.GothamBold
+        qaLbl.TextXAlignment = Enum.TextXAlignment.Left
+        qaLbl.LayoutOrder = 10
+        qaLbl.Parent = PControl
+
+        BigBtn('🔗 Start', Color3.fromRGB(0, 85, 170), Color3.fromRGB(0, 136, 255), PControl, 11, function()
+            if mockState.active or mockState.pendingTradeRequest then return end
+            if CONFIG.SHOW_TRADE_REQUEST then 
+                task.spawn(showTradeRequest)
+            else 
+                task.spawn(startMockTradeDirectly) 
+            end
+        end)
+
+        BigBtn('❌ Random', Color3.fromRGB(0, 68, 136), Color3.fromRGB(0, 119, 204), PControl, 12, function()
+            if mockState.active and mockState.trade then
+                addPetToPartnerOffer(getRandomHighValuePet(), generateRandomPetProperties())
+            end
+        end)
+
+        BigBtn('✅ Accept', Color3.fromRGB(0, 123, 170), Color3.fromRGB(0, 200, 240), PControl, 13, makePartnerAccept)
+
+        Spacer(2, PControl, 14)
+
+        local removePetsBtn = BigBtn('Rm Pets: OFF', Color3.fromRGB(0, 51, 85), Color3.fromRGB(0, 85, 136), PControl, 15)
+        removePetsBtn.MouseButton1Click:Connect(function()
+            mockState.removePartnerPetsOnConfirm = not mockState.removePartnerPetsOnConfirm
+            local on = mockState.removePartnerPetsOnConfirm
+            removePetsBtn.Text = on and 'Rm Pets: ON' or 'Rm Pets: OFF'
+            if on then
+                applyGradient(removePetsBtn, Color3.fromRGB(0, 123, 170), Color3.fromRGB(0, 200, 240))
+            else
+                applyGradient(removePetsBtn, Color3.fromRGB(0, 51, 85), Color3.fromRGB(0, 85, 136))
+            end
+        end)
+
+        local emojiBtn = BigBtn('🎭 Emoji: OFF', Color3.fromRGB(0, 51, 85), Color3.fromRGB(0, 85, 136), PControl, 16)
+        emojiBtn.MouseButton1Click:Connect(function()
+            _G.EmojiSystem.running = not _G.EmojiSystem.running
+            local on = _G.EmojiSystem.running
+            emojiBtn.Text = on and '🎭 Emoji: ON' or '🎭 Emoji: OFF'
+            if on then
+                applyGradient(emojiBtn, Color3.fromRGB(0, 123, 170), Color3.fromRGB(0, 200, 240))
+            else
+                applyGradient(emojiBtn, Color3.fromRGB(0, 51, 85), Color3.fromRGB(0, 85, 136))
+            end
+            if on then
+                task.spawn(function()
+                    while _G.EmojiSystem.running do
+                        task.wait(math.random(8,20)/10)
+                        if _G.EmojiSystem.running and mockState.active then
+                            _G.EmojiSystem.display(math.random(1, #_G.EmojiSystem.reactions))
+                        end
+                    end
+                end)
+            end
+        end)
+
+        -- Pet Type Selector
+        local spawnRow = Instance.new('Frame')
+        spawnRow.Size = UDim2.new(1,0,0,28)
+        spawnRow.BackgroundTransparency = 1
+        spawnRow.LayoutOrder = 17
+        spawnRow.Parent = PControl
+        
+        local srl = Instance.new('UIListLayout')
+        srl.FillDirection = Enum.FillDirection.Horizontal
+        srl.Padding = UDim.new(0,3)
+        srl.VerticalAlignment = Enum.VerticalAlignment.Center
+        srl.Parent = spawnRow
+        
+        local petTypes = { {name='regular',label='R'}, {name='neon',label='N'}, {name='mega',label='M'} }
+        local petTypeBtns = {}
+        
+        for _, pt in ipairs(petTypes) do
+            local b = Instance.new('TextButton')
+            b.Size = UDim2.new(0,42,1,0)
+            b.Text = pt.label
+            b.BackgroundColor3 = pt.name == 'regular' and COL.UptimeVal or COL.Gray
+            b.Font = Enum.Font.GothamBold
+            b.TextSize = 10
+            b.TextColor3 = COL.ButtonText -- Black text
+            b.BorderSizePixel = 0
+            b.AutoButtonColor = false
+            b.Parent = spawnRow
+            Corner(8, b)  -- Small row button: 8px
+            petTypeBtns[pt.name] = b
+            b.MouseButton1Click:Connect(function()
+                currentFakePetType = pt.name
+                for n, btn in pairs(petTypeBtns) do
+                    btn.BackgroundColor3 = n == pt.name and COL.UptimeVal or COL.Gray
+                end
+            end)
+        end
+
+        BigBtn('👤 Spawn', Color3.fromRGB(65,50,150), Color3.fromRGB(105,80,200), PControl, 18, function()
+            local petData, petFlags = nil, nil
+            if CONFIG.SPAWN_FAKE_PLAYER_WITH_RANDOM_PET then
+                local hv = getRandomHighValuePet()
+                petFlags = { M=currentFakePetType=='mega', N=currentFakePetType=='neon', F=true, R=true }
+                petData = { kind = GetKindPet(hv) }
+            end
+            task.spawn(function()
+                local success, userId = pcall(function() return Players:GetUserIdFromNameAsync(CONFIG.PARTNER_NAME) end)
+                if success then
+                    CreateFakePlayerCharacterFromPARTNER_NAME(CONFIG.PARTNER_NAME, userId, petData, petFlags)
+                end
+            end)
+        end)
+
+        local spawnPetBtn = BigBtn('SpawnPet:OFF', Color3.fromRGB(0, 51, 85), Color3.fromRGB(0, 85, 136), PControl, 19)
+        spawnPetBtn.MouseButton1Click:Connect(function()
+            CONFIG.SPAWN_FAKE_PLAYER_WITH_RANDOM_PET = not CONFIG.SPAWN_FAKE_PLAYER_WITH_RANDOM_PET
+            local on = CONFIG.SPAWN_FAKE_PLAYER_WITH_RANDOM_PET
+            spawnPetBtn.Text = on and 'SpawnPet:ON' or 'SpawnPet:OFF'
+            if on then
+                applyGradient(spawnPetBtn, Color3.fromRGB(0, 123, 170), Color3.fromRGB(0, 200, 240))
+            else
+                applyGradient(spawnPetBtn, Color3.fromRGB(0, 51, 85), Color3.fromRGB(0, 85, 136))
+            end
+        end)
+
+        BigBtn('🗑 DelFakes', Color3.fromRGB(157,58,0), Color3.fromRGB(207,108,0), PControl, 20, function()
+            pcall(function()
+                AnimationManager:Stop()
+                for _, folder in pairs(FakePlayers) do
+                    if folder and folder.Parent then folder:Destroy() end
+                end
+                FakePlayers = {}
+                FakePetRegistry = {}
+                fakePlayerIds = {}
+                _G.fakePlayerIds = {}
+            end)
+        end)
+
+        BigBtn('🚫 Block', Color3.fromRGB(0, 51, 85), Color3.fromRGB(0, 85, 136), PControl, 21, function()
+            local player = Players:FindFirstChild(partnerBox.Text)
+            if player then BlockPlayer(player) end
+        end)
+
+        Spacer(4, PControl, 99)
+
+        -- ==================== PLAYERS PAGE (P) ====================
+        local PPlayers = pages['P']
+
+        SectionLabel('🔍 Search', COL.Gold, PPlayers, 1)
+        local playerSearchCont, playerSearchBox = InputBox('Name...', PPlayers, 2)
+
+        BigBtn('🔄 From Trade', Color3.fromRGB(0, 85, 170), Color3.fromRGB(0, 136, 255), PPlayers, 3, function()
+            SetActiveTab('C')
+            pcall(function()
+                local tradePart = Players.LocalPlayer.PlayerGui.TradeApp.Frame.NegotiationFrame.Header.PartnerFrame.NameLabel.Text
+                for _, player in ipairs(Players:GetPlayers()) do
+                    if player.Name:lower() == tradePart:lower() then
+                        partnerBox.Text = player.Name
+                        updatePartnerFromUsername(player.Name)
+                        break
+                    end
+                end
+            end)
+        end)
+
+        -- Selection Mode Row
+        local modeRow2 = Instance.new('Frame')
+        modeRow2.Size = UDim2.new(1,0,0,32)
+        modeRow2.BackgroundTransparency = 1
+        modeRow2.LayoutOrder = 4
+        modeRow2.Parent = PPlayers
+        
+        local mr2l = Instance.new('UIListLayout')
+        mr2l.FillDirection = Enum.FillDirection.Horizontal
+        mr2l.Padding = UDim.new(0,4)
+        mr2l.VerticalAlignment = Enum.VerticalAlignment.Center
+        mr2l.Parent = modeRow2
+        
+        local selectModeBtn = Instance.new('TextButton')
+        selectModeBtn.Size = UDim2.new(0.5,-2,1,0)
+        selectModeBtn.BackgroundColor3 = COL.Gray
+        selectModeBtn.Text = 'Sel'
+        selectModeBtn.TextColor3 = Color3.fromRGB(204,204,204)
+        selectModeBtn.TextSize = 10
+        selectModeBtn.Font = Enum.Font.GothamBold
+        selectModeBtn.BorderSizePixel = 0
+        selectModeBtn.AutoButtonColor = false
+        selectModeBtn.Parent = modeRow2
+        Corner(8, selectModeBtn)  -- Small row button: 8px
+        
+        local blockSelBtn = Instance.new('TextButton')
+        blockSelBtn.Size = UDim2.new(0.5,-2,1,0)
+        blockSelBtn.BackgroundColor3 = COL.DarkRed
+        blockSelBtn.Text = 'Block'
+        blockSelBtn.TextColor3 = COL.White
+        blockSelBtn.TextSize = 10
+        blockSelBtn.Font = Enum.Font.GothamBold
+        blockSelBtn.BorderSizePixel = 0
+        blockSelBtn.AutoButtonColor = false
+        blockSelBtn.Parent = modeRow2
+        Corner(8, blockSelBtn)  -- Small row button: 8px
+
+        SectionLabel('👤 Online', COL.Gold, PPlayers, 5)
+
+        local onlinePlayers_frame = Instance.new('Frame')
+        onlinePlayers_frame.Size = UDim2.new(1,0,0,0)
+        onlinePlayers_frame.AutomaticSize = Enum.AutomaticSize.Y
+        onlinePlayers_frame.BackgroundTransparency = 1
+        onlinePlayers_frame.LayoutOrder = 6
+        onlinePlayers_frame.Parent = PPlayers
+        ListLayout(onlinePlayers_frame, 3)
+
+        local selectedPlayers = {}
+        local selectionMode = false
+
+        local function refreshPlayerList()
+            for _, ch in ipairs(onlinePlayers_frame:GetChildren()) do
+                if ch:IsA('TextButton') then ch:Destroy() end
+            end
+            local searchText = playerSearchBox.Text:lower()
+            local filtered = {}
+            for _, player in ipairs(Players:GetPlayers()) do
+                if player ~= Players.LocalPlayer then
+                    if searchText == '' or player.Name:lower():find(searchText, 1, true) then
+                        table.insert(filtered, player)
+                    end
+                end
+            end
+            table.sort(filtered, function(a,b) return a.Name:lower() < b.Name:lower() end)
+            for i, player in ipairs(filtered) do
+                local btn = Instance.new('TextButton')
+                btn.Size = UDim2.new(1,0,0,28)
+                btn.BackgroundColor3 = COL.Panel
+                btn.Text = '  ' .. player.Name
+                btn.TextColor3 = COL.TextGray
+                btn.TextSize = 10
+                btn.Font = Enum.Font.Gotham
+                btn.TextXAlignment = Enum.TextXAlignment.Left
+                btn.BorderSizePixel = 0
+                btn.LayoutOrder = i
+                btn.AutoButtonColor = false
+                btn.Parent = onlinePlayers_frame
+                Corner(6, btn)  -- List item: 6px
+                
+                btn.MouseEnter:Connect(function()
+                    TweenService:Create(btn,TweenInfo.new(0.12),{BackgroundColor3=Color3.fromRGB(32,32,52)}):Play()
+                end)
+                btn.MouseLeave:Connect(function()
+                    TweenService:Create(btn,TweenInfo.new(0.12),{BackgroundColor3=COL.Panel}):Play()
+                end)
+                
+                btn.MouseButton1Click:Connect(function()
+                    if selectionMode then
+                        selectedPlayers[player.Name] = not selectedPlayers[player.Name]
+                        btn.BackgroundColor3 = selectedPlayers[player.Name] and COL.UptimeVal or COL.Panel
+                    else
+                        SetActiveTab('C')
+                        partnerBox.Text = player.Name
+                        updatePartnerFromUsername(player.Name)
+                    end
+                end)
+            end
+        end
+
+        playerSearchBox:GetPropertyChangedSignal('Text'):Connect(refreshPlayerList)
+        Players.PlayerAdded:Connect(refreshPlayerList)
+        Players.PlayerRemoving:Connect(refreshPlayerList)
+        refreshPlayerList()
+
+        selectModeBtn.MouseButton1Click:Connect(function()
+            selectionMode = not selectionMode
+            selectModeBtn.Text = selectionMode and 'X' or 'Sel'
+            selectModeBtn.BackgroundColor3 = selectionMode and COL.Red or COL.Gray
+            if not selectionMode then
+                selectedPlayers = {}
+                refreshPlayerList()
+            end
+        end)
+        
+        blockSelBtn.MouseButton1Click:Connect(function()
+            local count = 0
+            for playerName, isSelected in pairs(selectedPlayers) do
+                if isSelected then
+                    local player = Players:FindFirstChild(playerName)
+                    if player then
+                        pcall(function() BlockPlayer(player) count = count + 1 end)
+                        task.wait(0.15)
+                    end
+                end
+            end
+            selectionMode = false
+            selectedPlayers = {}
+            selectModeBtn.Text = 'Sel'
+            selectModeBtn.BackgroundColor3 = COL.Gray
+            refreshPlayerList()
+            if HintApp then HintApp:hint({ text = 'Blocked ' .. count .. ' player(s)', length = 3, overridable = true }) end
+        end)
+
+        SectionLabel('🏆 Richest', COL.Gold, PPlayers, 7)
+
+        local richBtnRow = Instance.new('Frame')
+        richBtnRow.Size = UDim2.new(1,0,0,26)
+        richBtnRow.BackgroundTransparency = 1
+        richBtnRow.LayoutOrder = 8
+        richBtnRow.Parent = PPlayers
+        
+        local rbl = Instance.new('UIListLayout')
+        rbl.FillDirection = Enum.FillDirection.Horizontal
+        rbl.Padding = UDim.new(0,4)
+        rbl.Parent = richBtnRow
+
+        local listBtn2 = Instance.new('TextButton')
+        listBtn2.Size = UDim2.new(0,45,1,0)
+        listBtn2.BackgroundColor3 = Color3.new(1,1,1)
+        listBtn2.Text = 'List'
+        listBtn2.TextColor3 = COL.ButtonText -- Black text
+        listBtn2.TextSize = 10
+        listBtn2.Font = Enum.Font.GothamBold
+        listBtn2.BorderSizePixel = 0
+        listBtn2.AutoButtonColor = false
+        listBtn2.Parent = richBtnRow
+        applyGradient(listBtn2, Color3.fromRGB(0, 85, 170), Color3.fromRGB(0, 136, 255))
+        Corner(30, listBtn2)  -- Main button: pill shaped 30px
+        
+        local refreshBtn2 = Instance.new('TextButton')
+        refreshBtn2.Size = UDim2.new(0,35,1,0)
+        refreshBtn2.BackgroundColor3 = Color3.new(1,1,1)
+        refreshBtn2.Text = '🔄'
+        refreshBtn2.TextColor3 = COL.ButtonText -- Black text
+        refreshBtn2.TextSize = 11
+        refreshBtn2.Font = Enum.Font.GothamBold
+        refreshBtn2.BorderSizePixel = 0
+        refreshBtn2.AutoButtonColor = false
+        refreshBtn2.Parent = richBtnRow
+        applyGradient(refreshBtn2, Color3.fromRGB(0, 85, 170), Color3.fromRGB(0, 136, 255))
+        Corner(30, refreshBtn2)  -- Main button: pill shaped 30px
+
+        local richestData = {}
+        local richList = Instance.new('Frame')
+        richList.Size = UDim2.new(1,0,0,0)
+        richList.AutomaticSize = Enum.AutomaticSize.Y
+        richList.BackgroundTransparency = 1
+        richList.LayoutOrder = 9
+        richList.Parent = PPlayers
+        ListLayout(richList, 3)
+
+        local function buildRichestList()
+            for _, ch in ipairs(richList:GetChildren()) do
+                if ch:IsA('Frame') then ch:Destroy() end
+            end
+            richestData = {}
+            local localPlayer = Players.LocalPlayer
+            task.spawn(function()
+                for _, player in ipairs(Players:GetPlayers()) do
+                    if player ~= localPlayer then
+                        local totalValue = 0
+                        local success, profileData = pcall(function()
+                            return fetchProfile:InvokeServer(player.UserId)
+                        end)
+                        if success and profileData then
+                            local processed = processRawProfileData(profileData)
+                            local pets = extractAllPets(processed)
+                            for _, pet in ipairs(pets) do
+                                totalValue = totalValue + pet.value
+                            end
+                        end
+                        table.insert(richestData, { name = player.Name, value = totalValue, player = player })
+                    end
+                end
+                table.sort(richestData, function(a,b) return a.value > b.value end)
+                local rankColors = { Color3.fromRGB(255,215,0), Color3.fromRGB(192,192,192), Color3.fromRGB(205,127,50) }
+                for i = 1, math.min(#richestData, 15) do
+                    local data = richestData[i]
+                    local row = Instance.new('Frame')
+                    row.Size = UDim2.new(1,0,0,32)
+                    row.BackgroundColor3 = COL.Panel
+                    row.BorderSizePixel = 0
+                    row.LayoutOrder = i
+                    row.Parent = richList
+                    Corner(6, row)  -- List item: 6px
+                    
+                    local rankLbl = Instance.new('TextLabel')
+                    rankLbl.Size = UDim2.new(0,18,1,0)
+                    rankLbl.Position = UDim2.new(0,4,0,0)
+                    rankLbl.BackgroundTransparency = 1
+                    rankLbl.Text = tostring(i)
+                    rankLbl.TextColor3 = rankColors[i] or COL.SubText
+                    rankLbl.TextSize = 10
+                    rankLbl.Font = Enum.Font.GothamBold
+                    rankLbl.Parent = row
+                    
+                    local nameLbl = Instance.new('TextLabel')
+                    nameLbl.Size = UDim2.new(1,-80,1,0)
+                    nameLbl.Position = UDim2.new(0,24,0,0)
+                    nameLbl.BackgroundTransparency = 1
+                    nameLbl.Text = data.name
+                    nameLbl.TextColor3 = COL.White
+                    nameLbl.TextSize = 10
+                    nameLbl.Font = Enum.Font.GothamBold
+                    nameLbl.TextXAlignment = Enum.TextXAlignment.Left
+                    nameLbl.Parent = row
+                    
+                    local valLbl = Instance.new('TextLabel')
+                    valLbl.Size = UDim2.new(0,45,1,0)
+                    valLbl.Position = UDim2.new(1,-70,0,0)
+                    valLbl.BackgroundTransparency = 1
+                    valLbl.Text = formatValue(data.value)
+                    valLbl.TextColor3 = COL.UptimeVal
+                    valLbl.TextSize = 9
+                    valLbl.Font = Enum.Font.GothamBold
+                    valLbl.TextXAlignment = Enum.TextXAlignment.Right
+                    valLbl.Parent = row
+                    
+                    local tradeSmall = Instance.new('TextButton')
+                    tradeSmall.Size = UDim2.new(0,40,0,18)
+                    tradeSmall.Position = UDim2.new(1,-46,0.5,-9)
+                    tradeSmall.BackgroundColor3 = Color3.new(1,1,1)
+                    tradeSmall.Text = 'Trd'
+                    tradeSmall.TextColor3 = COL.ButtonText -- Black text
+                    tradeSmall.TextSize = 8
+                    tradeSmall.Font = Enum.Font.GothamBold
+                    tradeSmall.BorderSizePixel = 0
+                    tradeSmall.AutoButtonColor = false
+                    tradeSmall.Parent = row
+                    applyGradient(tradeSmall, Color3.fromRGB(0, 85, 170), Color3.fromRGB(0, 136, 255))
+                    Corner(4, tradeSmall)  -- Small button: 4px
+                    
+                    local pd = data
+                    tradeSmall.MouseButton1Click:Connect(function() sendTradeToPlayer(pd.player) end)
+                end
+            end)
+        end
+
+        refreshBtn2.MouseButton1Click:Connect(buildRichestList)
+        listBtn2.MouseButton1Click:Connect(buildRichestList)
+        task.delay(3, buildRichestList)
+        Spacer(4, PPlayers, 99)
+
+        -- ==================== PETS PAGE (T) ====================
+        local PPets = pages['T']
+
+        SectionLabel('🐾 Add Pet', COL.Gold, PPets, 1)
+        local petNameCont, petNameBox = InputBox('Pet...', PPets, 2)
+
+        -- Pet Flags Row
+        local flagRow = Instance.new('Frame')
+        flagRow.Size = UDim2.new(1,0,0,28)
+        flagRow.BackgroundTransparency = 1
+        flagRow.LayoutOrder = 3
+        flagRow.Parent = PPets
+        
+        local frl = Instance.new('UIListLayout')
+        frl.FillDirection = Enum.FillDirection.Horizontal
+        frl.Padding = UDim.new(0,3)
+        frl.Parent = flagRow
+
+        local prefixDefs = { {k='M',label='M'}, {k='N',label='N'}, {k='F',label='F'}, {k='R',label='R'} }
+        local flagBtns = {}
+        
+        for _, pdef in ipairs(prefixDefs) do
+            local b = Instance.new('TextButton')
+            b.Size = UDim2.new(0.24,-2,1,0)
+            b.Text = pdef.label
+            b.BackgroundColor3 = COL.Gray
+            b.TextColor3 = COL.ButtonText -- Black text
+            b.TextSize = 10
+            b.Font = Enum.Font.GothamBold
+            b.BorderSizePixel = 0
+            b.AutoButtonColor = false
+            b.Parent = flagRow
+            Corner(8, b)  -- Small row button: 8px
+            flagBtns[pdef.k] = b
+            b.MouseButton1Click:Connect(function()
+                if pdef.k == 'M' and petSpawnState.activeFlags['N'] then return end
+                if pdef.k == 'N' and petSpawnState.activeFlags['M'] then return end
+                petSpawnState.activeFlags[pdef.k] = not petSpawnState.activeFlags[pdef.k]
+                b.BackgroundColor3 = petSpawnState.activeFlags[pdef.k] and COL.UptimeVal or COL.Gray
+            end)
+        end
+
+        BigBtn('+ Add', Color3.fromRGB(0, 85, 170), Color3.fromRGB(0, 136, 255), PPets, 4, function()
+            local name = petNameBox.Text
+            if name and name ~= '' then addPetToPartnerOffer(name, petSpawnState.activeFlags) end
+        end)
+
+        BigBtn('🗑 Remove', Color3.fromRGB(0, 51, 85), Color3.fromRGB(0, 85, 136), PPets, 5, removeLatestPetFromPartnerOffer)
+
+        BigBtn('🎲 Rand HV', Color3.fromRGB(0, 68, 136), Color3.fromRGB(0, 119, 204), PPets, 6, function()
+            addPetToPartnerOffer(getRandomHighValuePet(), generateRandomPetProperties())
+        end)
+
+        SectionLabel('⬛ High-Value', COL.Gold, PPets, 7)
+        
+        for i, petName in ipairs(completePetList) do
+            if i <= 8 then
+                ListItem(petName, PPets, 7+i, function()
+                    petNameBox.Text = petName
+                end)
+            end
+        end
+        Spacer(4, PPets, 99)
+
+        -- ==================== USERS PAGE (U) ====================
+        local PUsers = pages['U']
+
+        SectionLabel('👤 Find', COL.Gold, PUsers, 1)
+        local userSearchCont, userSearchBox = InputBox('User...', PUsers, 2)
+
+        SectionLabel('👥 Custom', COL.Gold, PUsers, 3)
+
+        local function refreshUserList()
+            for _, ch in ipairs(PUsers:GetChildren()) do
+                if ch:IsA('TextButton') and ch.LayoutOrder >= 4 and ch.LayoutOrder < 50 then 
+                    ch:Destroy() 
+                end
+            end
+            local searchText = userSearchBox.Text:lower()
+            local filtered = {}
+            for _, username in ipairs(customUsers) do
+                if searchText == '' or username:lower():find(searchText, 1, true) then
+                    table.insert(filtered, username)
+                end
+            end
+            table.sort(filtered, function(a,b) return a:lower() < b:lower() end)
+            for i = 1, math.min(#filtered, 12) do
+                ListItem(filtered[i], PUsers, 3+i, function()
+                    SetActiveTab('C')
+                    partnerBox.Text = filtered[i]
+                    updatePartnerFromUsername(filtered[i])
+                end)
+            end
+        end
+        
+        userSearchBox:GetPropertyChangedSignal('Text'):Connect(refreshUserList)
+        refreshUserList()
+
+        SectionLabel('💬 Chat', COL.Gold, PUsers, 50)
+        local chatCont, chatBox = InputBox('Msg...', PUsers, 51)
+        
+        BigBtn('💬 Send', Color3.fromRGB(0, 85, 170), Color3.fromRGB(0, 136, 255), PUsers, 52, function()
+            local msg = chatBox.Text
+            if msg and msg ~= '' then 
+                sendTradeChatMessage(msg)
+                chatBox.Text = '' 
+            end
+        end)
+
+        SectionLabel('⬛ Quick', COL.Gold, PUsers, 53)
+        
+        for i, message in ipairs(CONFIG.CHAT_MESSAGES) do
+            if i <= 8 then
+                ListItem(message, PUsers, 53+i, function() 
+                    sendTradeChatMessage(message) 
+                end)
+            end
+        end
+        Spacer(4, PUsers, 999)
+
+        -- ==================== SETTINGS PAGE (S) ====================
+        local PSettings = pages['S']
+
+        SectionLabel('⚙️ Settings', COL.Gold, PSettings, 1)
+
+        local function SettingsToggle(label, defaultOn, order, parent, onToggle)
+            local row = Instance.new('Frame')
+            row.Size = UDim2.new(1,0,0,28)
+            row.BackgroundTransparency = 1
+            row.LayoutOrder = order
+            row.Parent = parent
+            
+            local rl = Instance.new('UIListLayout')
+            rl.FillDirection = Enum.FillDirection.Horizontal
+            rl.VerticalAlignment = Enum.VerticalAlignment.Center
+            rl.Padding = UDim.new(0,4)
+            rl.Parent = row
+            
+            local dot = Instance.new('Frame')
+            dot.Size = UDim2.new(0,6,0,6)
+            dot.BackgroundColor3 = defaultOn and COL.ToggleDot or COL.Red
+            dot.BorderSizePixel = 0
+            dot.Parent = row
+            Corner(999, dot)  -- Circle dot
+            
+            local lbl = Instance.new('TextLabel')
+            lbl.Size = UDim2.new(0,70,1,0)
+            lbl.BackgroundTransparency = 1
+            lbl.Text = label
+            lbl.TextColor3 = COL.SubText
+            lbl.TextSize = 10
+            lbl.Font = Enum.Font.Gotham
+            lbl.TextXAlignment = Enum.TextXAlignment.Left
+            lbl.Parent = row
+            
+            local togBtn = Instance.new('TextButton')
+            togBtn.Size = UDim2.new(1,-80,1,0)
+            togBtn.BackgroundColor3 = Color3.new(1,1,1)
+            togBtn.Text = defaultOn and 'ON' or 'OFF'
+            togBtn.TextColor3 = COL.ButtonText -- Black text
+            togBtn.TextSize = 10
+            togBtn.Font = Enum.Font.GothamBold
+            togBtn.BorderSizePixel = 0
+            togBtn.AutoButtonColor = false
+            togBtn.Parent = row
+            if defaultOn then
+                applyGradient(togBtn, Color3.fromRGB(0, 123, 170), Color3.fromRGB(0, 200, 240))
+            else
+                applyGradient(togBtn, Color3.fromRGB(0, 51, 85), Color3.fromRGB(0, 85, 136))
+            end
+            Corner(30, togBtn)  -- Toggle ON button: pill shaped 30px
+            
+            local state = defaultOn
+            togBtn.MouseButton1Click:Connect(function()
+                state = not state
+                togBtn.Text = state and 'ON' or 'OFF'
+                if state then
+                    applyGradient(togBtn, Color3.fromRGB(0, 123, 170), Color3.fromRGB(0, 200, 240))
+                    dot.BackgroundColor3 = COL.ToggleDot
+                else
+                    applyGradient(togBtn, Color3.fromRGB(0, 51, 85), Color3.fromRGB(0, 85, 136))
+                    dot.BackgroundColor3 = COL.Red
+                end
+                if onToggle then onToggle(state) end
+            end)
+            return row, togBtn
+        end
+
+        SettingsToggle('Auto P', true, 2, PSettings, function(on) 
+            CONFIG.AUTO_PARTNER = on 
+        end)
+        
+        SettingsToggle('Friend', CONFIG.FRIEND_PARTNER, 3, PSettings, function(on) 
+            CONFIG.FRIEND_PARTNER = on 
+        end)
+        
+        SettingsToggle('ShowReq', CONFIG.SHOW_TRADE_REQUEST, 4, PSettings, function(on) 
+            CONFIG.SHOW_TRADE_REQUEST = on 
+        end)
+
+        SectionLabel('🕐 Server', COL.Gold, PSettings, 5)
+        
+        local uptimeRow = Instance.new('Frame')
+        uptimeRow.Size = UDim2.new(1,0,0,30)
+        uptimeRow.BackgroundColor3 = COL.Panel
+        uptimeRow.BorderSizePixel = 0
+        uptimeRow.LayoutOrder = 6
+        uptimeRow.Parent = PSettings
+        Corner(6, uptimeRow)  -- List item: 6px
+        
+        local uptLbl = Instance.new('TextLabel')
+        uptLbl.Size = UDim2.new(0.5,0,1,0)
+        uptLbl.Position = UDim2.new(0,8,0,0)
+        uptLbl.BackgroundTransparency = 1
+        uptLbl.Text = 'Uptime'
+        uptLbl.Font = Enum.Font.GothamBold
+        uptLbl.TextSize = 10
+        uptLbl.TextColor3 = COL.TitleText
+        uptLbl.TextXAlignment = Enum.TextXAlignment.Left
+        uptLbl.Parent = uptimeRow
+        
+        local uptVal = Instance.new('TextLabel')
+        uptVal.Size = UDim2.new(0.5,-8,1,0)
+        uptVal.Position = UDim2.new(0.5,0,0,0)
+        uptVal.BackgroundTransparency = 1
+        uptVal.Text = '0h 0m'
+        uptVal.Font = Enum.Font.GothamBold
+        uptVal.TextSize = 10
+        uptVal.TextColor3 = COL.UptimeVal
+        uptVal.TextXAlignment = Enum.TextXAlignment.Right
+        uptVal.Parent = uptimeRow
+        
+        task.spawn(function()
+            while true do
+                local u = workspace.DistributedGameTime
+                uptVal.Text = string.format('%dh %dm', math.floor(u/3600), math.floor((u%3600)/60))
+                task.wait(1)
+            end
+        end)
+
+        BigBtn('💾 Save', Color3.fromRGB(0, 85, 170), Color3.fromRGB(0, 136, 255), PSettings, 7, function()
+            if HintApp then 
+                HintApp:hint({ text = 'Saved!', length = 2, overridable = true }) 
+            end
+        end)
+        
+        BigBtn('🔄 Reset', Color3.fromRGB(0, 51, 85), Color3.fromRGB(0, 85, 136), PSettings, 8, function()
+            if HintApp then 
+                HintApp:hint({ text = 'Reset!', length = 2, overridable = true }) 
+            end
+        end)
+        
+        Spacer(4, PSettings, 99)
+
+        -- ==================== DRAGGABLE FUNCTIONALITY WITH LOCK ====================
+        local dragging, dragInput, dragStart, startPos = false, nil, nil, nil
+        
+        mainFrame.InputBegan:Connect(function(input)
+            if isLocked then return end -- Don't drag if locked
+            if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
+                dragging = true
+                dragStart = input.Position
+                startPos = mainFrame.Position
+                input.Changed:Connect(function()
+                    if input.UserInputState == Enum.InputState.End then 
+                        dragging = false 
+                    end
+                end)
+            end
+        end)
+        
+        mainFrame.InputChanged:Connect(function(input)
+            if isLocked then return end -- Don't track drag input if locked
+            if input.UserInputType == Enum.UserInputType.MouseMovement or input.UserInputType == Enum.UserInputType.Touch then
+                dragInput = input
+            end
+        end)
+        
+        UserInputService.InputChanged:Connect(function(input)
+            if input == dragInput and dragging and not isLocked then
+                local delta = input.Position - dragStart
+                mainFrame.Position = UDim2.new(
+                    startPos.X.Scale, 
+                    startPos.X.Offset + delta.X, 
+                    startPos.Y.Scale, 
+                    startPos.Y.Offset + delta.Y
+                )
+            end
+        end)
+
+        -- ==================== TOGGLE WITH F6 ====================
+        UserInputService.InputBegan:Connect(function(input, gameProcessed)
+            if gameProcessed then return end
+            if input.KeyCode == Enum.KeyCode.F6 then 
+                mainFrame.Visible = not mainFrame.Visible 
+            end
+        end)
+
+        -- ==================== RGB BORDER EFFECT ====================
+        local RGBHue = 0
+        task.spawn(function()
+            while true do
+                task.wait(0.03)
+                RGBHue = (RGBHue + 0.5) % 360
+                mainStroke.Color = Color3.fromHSV(RGBHue/360, 0.7, 1)
+            end
+        end)
+
+        -- ==================== NOCLIP LOOP FOR FAKE PLAYERS ====================
+        task.spawn(function()
+            while true do
+                task.wait(1)
+                enableNoclipForAllFakePlayers()
+                enableNoclipForPets()
+            end
+        end)
+
+        -- Start with Control tab active
+        SetActiveTab('C')
+
+        print("✅ Mock Trade GUI (Icy Neon Blue & Cyan) loaded! Press F6 to toggle. Lock button to prevent dragging.")
+    end)
+    
+    if not _ok then
+        warn("❌ Mock Trade GUI Error: " .. tostring(_err))
+        print("❌ Mock Trade GUI Error: " .. tostring(_err))
+    end
+end)
+
+print("Mock Trade with Suggest System loaded successfully!")
